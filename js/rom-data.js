@@ -86,7 +86,7 @@ export const AAOS_CITATION = 'AAOS, Joint Motion: Method of Measuring and Record
 export const MOTIONS = {
   // ───────────── 앞모습 (Front View) ─────────────
   shoulder_abduction: {
-    id: 'shoulder_abduction', view: 'front', order: 1,
+    id: 'shoulder_abduction', view: 'front', order: 2,
     nameKo: '어깨 외전', nameEn: 'Shoulder Abduction', bilateral: true,
     aaos: [0, 180], aaosNote: 'AAOS 0–180°', cdcKey: null,
     measure: 'shoulderElev', track: 'max',
@@ -96,7 +96,7 @@ export const MOTIONS = {
     valueRange: [-30, 200],
   },
   shoulder_adduction: {
-    id: 'shoulder_adduction', view: 'front', order: 2,
+    id: 'shoulder_adduction', view: 'front', order: 3,
     nameKo: '어깨 내전', nameEn: 'Shoulder Horizontal Adduction', bilateral: true,
     aaos: [0, 130], aaosNote: 'AAOS 수평내전 0–130° · 팔을 몸 앞으로 가로질러 반대쪽 어깨 방향으로', cdcKey: null,
     measure: 'shoulderHoriz', track: 'max',
@@ -106,7 +106,7 @@ export const MOTIONS = {
     valueRange: [-10, 180],
   },
   elbow_carrying_angle: {
-    id: 'elbow_carrying_angle', view: 'front', order: 3,
+    id: 'elbow_carrying_angle', view: 'front', order: 1,
     nameKo: '팔꿈치 운반각', nameEn: 'Elbow Carrying Angle', bilateral: true,
     aaos: [5, 20], aaosNote: '임상 참고 5–15°(AAOS 원표 없음, 출처별 5–20°)', cdcKey: null,
     measure: 'carrying', track: 'max', staticOk: true, band: true,
@@ -331,9 +331,9 @@ export const MOTIONS = {
 
 // 측정 순서 (브리프의 순서를 그대로 따름)
 export const FRONT_ORDER = [
+  { motion: 'elbow_carrying_angle' },
   { motion: 'shoulder_abduction' },
   { motion: 'shoulder_adduction' },
-  { motion: 'elbow_carrying_angle' },
   { motion: 'shoulder_internal_rotation' },
   { motion: 'shoulder_external_rotation' },
   { motion: 'forearm_pronation' },

@@ -556,7 +556,7 @@ function renderSetup() {
   if (s.type === 'rom') {
     const vm = viewModeOf(s.views);
     opts.innerHTML = `<div class="radio-cards" id="viewRadios">
-        <label class="radio-card"><input type="radio" name="romView" value="front" ${vm === 'front' ? 'checked' : ''}><div><b>앞모습 (${countMeasuredItems(['front'])}개 측정값)</b><span class="desc">어깨 외전·내전, 팔꿈치 운반각, 어깨 내·외회전, 전완 회내·회외, 고관절 외·내전, 체간 측굴 — 좌우 분리</span></div></label>
+        <label class="radio-card"><input type="radio" name="romView" value="front" ${vm === 'front' ? 'checked' : ''}><div><b>앞모습 (${countMeasuredItems(['front'])}개 측정값)</b><span class="desc">팔꿈치 운반각, 어깨 외전·내전, 어깨 내·외회전, 전완 회내·회외, 고관절 외·내전, 체간 측굴 — 좌우 분리</span></div></label>
         <label class="radio-card"><input type="radio" name="romView" value="side" ${vm === 'side' ? 'checked' : ''}><div><b>옆모습 (${countMeasuredItems(['side'])}개 측정값)</b><span class="desc">어깨 굴곡·신전, 팔꿈치 굴곡·신전, 고관절 굴곡·신전, 무릎 굴곡·신전, 발목 배측·족저굴곡, 체간 굴곡·신전, 경추 굴곡·신전 — 좌우 분리</span></div></label>
         <label class="radio-card"><input type="radio" name="romView" value="both" ${vm === 'both' ? 'checked' : ''}><div><b>앞모습 → 옆모습 전체 (${countMeasuredItems(['front', 'side'])}개 측정값)</b><span class="desc">앞모습을 마친 뒤 옆모습으로 이어서 진행합니다. (기준 자세 등록 2회)</span></div></label>
       </div>
