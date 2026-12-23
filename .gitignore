@@ -1,0 +1,9 @@
+# 로컬 검증 산출물·스크린샷 (저장소에 올리지 않음)
+tests/
+
+# OS / 편집기 임시 파일
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+*~

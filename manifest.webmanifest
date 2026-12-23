@@ -1,0 +1,33 @@
+{
+  "name": "환자 동작 평가 — 관절가동범위 · 균형능력",
+  "short_name": "환자 동작 평가",
+  "description": "물리치료사용 카메라 기반 관절가동범위(ROM)·균형능력 평가 앱 — 영상은 저장하지 않고 각도·균형 수치만 기기에 저장합니다.",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f2f6f7",
+  "theme_color": "#0e6f7a",
+  "icons": [
+    {
+      "src": "assets/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

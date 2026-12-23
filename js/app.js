@@ -1,0 +1,2109 @@
+// 환자 동작 평가 앱 — 화면 전환·환자 관리·측정 세션·결과지·내보내기
+
+import {
+  APP_NAME, APP_VERSION, APP_TAG, SCHEMA_VERSION, MIN_SUPPORTED_SCHEMA, REFERENCE_VERSION,
+  MIGRATIONS, APP_RELEASES, STORAGE_MODES, DEFAULT_SETTINGS, MODEL_INFO,
+} from './constants.js';
+import {
+  VIEWS, MOTIONS, CDC_REFERENCE, CDC_CITATION, AAOS_CITATION, buildTasks, countMeasuredItems,
+  formatGuide, SIDE_KO, SIDE_EN, listMotionsForView, getCdcReference, cdcAgeBand,
+} from './rom-data.js';
+import { Store, uid, nowIso } from './store.js';
+import { AudioFx } from './audio.js';
+import {
+  computeRaw, computeAngle, buildBaselineFromFrames, simulatePose, simulateBalancePose, computeCenterOfMass,
+  drawPoseOverlay, computeContainRect, PoseFilter, createPoseLandmarker, startCamera, stopStream, listVideoInputs,
+} from './pose-engine.js';
+import {
+  buildRomRows, summarizeRom, buildBalanceResult, computeFootMetrics, downsampleTrajectory, buildShareSummary,
+} from './analysis.js';
+
+const fmtNum = (v, d = 1) => (d === 0 ? String(Math.round(Number(v))) : Number(v).toFixed(d));
+import * as X from './exporter.js';
+
+/* ───────────────────────── 상태 ───────────────────────── */
+const app = {
+  store: null, audio: null,
+  settings: { ...DEFAULT_SETTINGS },
+  patients: [], assessments: [],
+  selectedPatientId: null,
+  screen: 'home',
+  setup: null,       // { type, patientId, views }
+  session: null,
+  sessionToken: 0,
+  result: null,      // { assessment, patient, prev, rows, balance, selectedForRemeasure }
+  cameraList: [],
+  focusNote: '',
+  lastAnnouncement: null,
+  lastExport: null,
+  lastShareLink: null,
+  ready: false,
+};
+window.__app = app;
+
+const viewerState = {
+  running: false, rafId: 0, stream: null, landmarker: null, landmarkerModel: null,
+  filter: new PoseFilter(), lastVideoTime: -1, fps: 0, lastFrameTick: 0, ms: 0,
+  frame: null, vw: 1280, vh: 720, source: 'sim', modelName: '',
+  lastSimAt: 0, contentRect: null, overlayStats: { lowVisCount: 0, drawn: 0 }, lowVisCount: 0,
+};
+app.viewer = viewerState;
+
+const HOLD_MS = 1000;
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const round1 = (v) => Math.round(v * 10) / 10;
+const SEX_KO = { M: '남', F: '여', other: '기타', unspecified: '미입력' };
+const REASON_KO = { auto: '자동 백업', manual: '수동', 'pre-migration': '마이그레이션 전', 'pre-import': '복원 전', 'pre-restore': '복원 전' };
+
+function emptyPain() { return { present: null, location: '', vas: null, memo: '' }; }
+
+function ageFromBirth(bd) {
+  if (!bd) return null;
+  const b = new Date(bd + 'T00:00:00');
+  if (isNaN(b.getTime())) return null;
+  const now = new Date();
+  let a = now.getFullYear() - b.getFullYear();
+  const m = now.getMonth() - b.getMonth();
+  if (m < 0 || (m === 0 && now.getDate() < b.getDate())) a -= 1;
+  return a;
+}
+
+function dateShort(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}.${p(d.getDate())}`;
+}
+
+/* ───────────────────────── 토스트 · 모달 ───────────────────────── */
+function toast(msg, kind = '', ms = 2800) {
+  const root = $('#toastRoot');
+  if (!root) return;
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  root.appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+
+function openModal(html, { wide = false, onMount } = {}) {
+  const root = $('#modalRoot');
+  const wrap = document.createElement('div');
+  wrap.className = 'modal-backdrop';
+  wrap.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">${html}</div>`;
+  root.appendChild(wrap);
+  wrap.querySelectorAll('[data-modal-close]').forEach((b) => b.addEventListener('click', () => wrap.remove()));
+  if (onMount) onMount(wrap);
+  return wrap;
+}
+
+function closeModal(el) {
+  if (!el) { document.querySelector('#modalRoot .modal-backdrop:last-child')?.remove(); return; }
+  if (el.classList?.contains('modal-backdrop')) el.remove();
+  else el.closest?.('.modal-backdrop')?.remove();
+}
+
+function confirmModal({ title, body, confirmLabel = '확인', cancelLabel = '취소', danger = false, onConfirm }) {
+  openModal(`<h3>${esc(title)}</h3><div class="modal-body"><p>${body}</p></div>
+    <div class="modal-actions"><button type="button" class="btn ghost" data-modal-close>${esc(cancelLabel)}</button>
+    <button type="button" class="btn ${danger ? 'danger' : 'primary'}" id="btnModalConfirm">${esc(confirmLabel)}</button></div>`, {
+    onMount(wrap) {
+      wrap.querySelector('#btnModalConfirm').addEventListener('click', () => { wrap.remove(); onConfirm?.(); });
+    },
+  });
+}
+
+/* ───────────────────────── 부팅 · 데이터 ───────────────────────── */
+async function reloadData() {
+  app.patients = await app.store.getAllPatients();
+  app.assessments = await app.store.getAllAssessments();
+}
+
+function renderHeader() {
+  $('#appVersionBadge').textContent = `v${APP_VERSION} · schema v${SCHEMA_VERSION}`;
+  $('#storageModeChip').textContent = STORAGE_MODES[app.settings.storageMode].label;
+}
+
+function showScreen(name) {
+  app.screen = name;
+  document.body.dataset.screen = name;
+  $('#screenHome').classList.toggle('hidden', name !== 'home');
+  $('#screenSetup').classList.toggle('hidden', name !== 'setup');
+  $('#screenResult').classList.toggle('hidden', name !== 'result');
+}
+
+function renderHome() {
+  renderHeader();
+  renderPatientPanel();
+  renderDataPanel();
+  showScreen('home');
+}
+
+/* ───────────────────────── 환자 패널 ───────────────────────── */
+function assessmentSummary(a) {
+  const patient = app.patients.find((p) => p.id === a.patientId) || null;
+  if (a.type === 'rom') {
+    const rows = buildRomRows(a, patient, null);
+    const s = summarizeRom(rows);
+    const views = (a.views || []).map((v) => VIEWS[v]?.nameKo || v).join('→');
+    return `${views ? views + ' · ' : ''}총 ${s.total}항목 · 정상 ${s.normal} · 제한 ${s.limited} · 증가 ${s.increased}`;
+  }
+  const b = a.balance;
+  if (!b) return '결과 없음';
+  return `종합 위험지수 ${b.overallIndex}점 (${b.tier}) · 오른발 ${b.right?.index ?? '—'} / 왼발 ${b.left?.index ?? '—'}`;
+}
+
+function renderPatientPanel() {
+  const q = ($('#patientSearch')?.value || '').trim().toLowerCase();
+  const patients = app.patients;
+  const filtered = patients.filter((p) => !q || (p.name || '').toLowerCase().includes(q) || (p.employeeId || '').toLowerCase().includes(q));
+  const sel = patients.find((p) => p.id === app.selectedPatientId) || null;
+
+  const box = $('#selectedPatientBox');
+  if (!sel) {
+    box.className = 'selected-patient none';
+    box.innerHTML = '평가할 환자를 선택하거나 <b>＋ 새 환자 등록</b>으로 추가하세요. 환자를 선택한 뒤 <b>1번 관절가동범위</b> 또는 <b>2번 균형능력평가</b>를 누릅니다.';
+  } else {
+    const age = ageFromBirth(sel.birthDate);
+    box.className = 'selected-patient';
+    box.innerHTML = `<span class="sp-name">${esc(sel.name)}</span>
+      <span class="muted">사번 ${esc(sel.employeeId || '-')}</span>
+      <span class="muted">생년월일 ${esc(sel.birthDate || '-')}${age != null ? ` (${age}세)` : ''}</span>
+      <span class="muted">성별 ${SEX_KO[sel.sex] || '미입력'}</span>
+      <span class="chip">선택됨</span>
+      <button id="btnUnselectPatient" class="btn ghost small-btn" type="button">선택 해제</button>`;
+    $('#btnUnselectPatient').addEventListener('click', () => { app.selectedPatientId = null; renderPatientPanel(); });
+  }
+
+  const list = $('#patientList');
+  if (!patients.length) {
+    list.innerHTML = '<div class="empty-state">등록된 환자가 없습니다. "＋ 새 환자 등록"으로 첫 환자를 등록하세요.</div>';
+  } else if (!filtered.length) {
+    list.innerHTML = '<div class="empty-state">검색 결과가 없습니다.</div>';
+  } else {
+    list.innerHTML = filtered.map((p) => {
+      const mine = app.assessments.filter((a) => a.patientId === p.id);
+      const last = mine[0]?.createdAt;
+      const age = ageFromBirth(p.birthDate);
+      return `<div class="patient-row ${p.id === app.selectedPatientId ? 'selected' : ''}" data-patient-id="${p.id}" role="button" tabindex="0">
+        <span class="pr-name">${esc(p.name)}</span>
+        <span class="pr-meta">사번 ${esc(p.employeeId || '-')} · ${esc(p.birthDate || '-')}${age != null ? ` (${age}세)` : ''} · ${SEX_KO[p.sex] || '미입력'}</span>
+        <span class="pr-right">
+          <span class="pr-meta">평가 ${mine.length}회${last ? ` · 최근 ${dateShort(last)}` : ''}</span>
+          <button class="btn ghost small-btn btn-edit-patient" data-edit-id="${p.id}" type="button">수정</button>
+          <button class="btn ghost small-btn btn-del-patient" data-del-id="${p.id}" type="button">삭제</button>
+        </span></div>`;
+    }).join('');
+    list.querySelectorAll('.patient-row').forEach((row) => {
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('.btn-edit-patient') || e.target.closest('.btn-del-patient')) return;
+        app.selectedPatientId = row.dataset.patientId;
+        renderPatientPanel();
+      });
+    });
+    list.querySelectorAll('.btn-edit-patient').forEach((b) => b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openPatientModal(app.patients.find((p) => p.id === b.dataset.editId));
+    }));
+    list.querySelectorAll('.btn-del-patient').forEach((b) => b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const p = app.patients.find((x) => x.id === b.dataset.delId);
+      const n = app.assessments.filter((a) => a.patientId === p.id).length;
+      confirmModal({
+        title: '환자 삭제', body: `‘${esc(p.name)}’ 환자와 측정 기록 ${n}건을 삭제할까요? 되돌리려면 백업 스냅샷으로 복원해야 합니다.`,
+        confirmLabel: '삭제', danger: true,
+        onConfirm: async () => {
+          await app.store.deletePatient(p.id);
+          if (app.selectedPatientId === p.id) app.selectedPatientId = null;
+          await app.store.createSnapshot('manual', '환자 삭제 후 자동 보관');
+          await reloadData(); renderPatientPanel(); renderDataPanel();
+          toast('환자가 삭제되었습니다.', 'ok');
+        },
+      });
+    }));
+  }
+  renderHistory();
+}
+
+function renderHistory() {
+  const host = $('#patientHistory');
+  const sel = app.patients.find((p) => p.id === app.selectedPatientId);
+  if (!sel) { host.innerHTML = ''; return; }
+  const list = app.assessments.filter((a) => a.patientId === sel.id);
+  host.innerHTML = `<div class="patient-history"><h3>${esc(sel.name)} 님 측정 이력 (${list.length})</h3>${
+    list.length ? list.map((a) => `<div class="history-row" data-assess-id="${a.id}">
+        <span class="h-date">${X.dateLabel(a.createdAt)}</span>
+        <span class="h-type">${a.type === 'rom' ? 'ROM' : '균형'}</span>
+        <span class="h-sum">${esc(assessmentSummary(a))}</span>
+        <span class="h-actions">
+          <button class="btn small-btn" type="button" data-open-assess="${a.id}">결과지 보기</button>
+          <button class="btn ghost small-btn" type="button" data-del-assess="${a.id}">삭제</button>
+        </span></div>`).join('')
+      : '<div class="empty-state">아직 평가 기록이 없습니다. 위의 1번 또는 2번을 눌러 첫 측정을 시작하세요.</div>'
+  }</div>`;
+  host.querySelectorAll('[data-open-assess]').forEach((b) => b.addEventListener('click', () => openResult(b.dataset.openAssess)));
+  host.querySelectorAll('[data-del-assess]').forEach((b) => b.addEventListener('click', () => {
+    const a = app.assessments.find((x) => x.id === b.dataset.delAssess);
+    confirmModal({
+      title: '평가 기록 삭제', body: `${X.dateLabel(a.createdAt)} ${a.type === 'rom' ? '관절가동범위' : '균형능력'} 기록을 삭제할까요?`,
+      confirmLabel: '삭제', danger: true,
+      onConfirm: async () => {
+        await app.store.deleteAssessment(a.id);
+        await app.store.createSnapshot('manual', '평가 기록 삭제 후 자동 보관');
+        await reloadData(); renderPatientPanel(); renderDataPanel();
+        toast('기록이 삭제되었습니다.', 'ok');
+      },
+    });
+  }));
+}
+
+function openPatientModal(existing = null) {
+  const p = existing || {};
+  openModal(`<h3>${existing ? '환자 정보 수정' : '새 환자 등록'}</h3>
+    <div class="modal-body">
+      <p class="muted small">환자 식별 정보는 이 기기에만 저장되며, 카메라 영상은 저장하지 않습니다.</p>
+      <div class="form-grid">
+        <label class="form-field">이름 *<input class="input" id="pfName" type="text" value="${esc(p.name || '')}" placeholder="예: 홍길동" autocomplete="off"></label>
+        <label class="form-field">사번 *<input class="input" id="pfEmployeeId" type="text" value="${esc(p.employeeId || '')}" placeholder="예: PT-0231" autocomplete="off"></label>
+        <label class="form-field">생년월일<input class="input" id="pfBirthDate" type="date" value="${esc(p.birthDate || '')}"></label>
+        <label class="form-field">성별
+          <select class="input" id="pfSex">
+            <option value="M" ${p.sex === 'M' ? 'selected' : ''}>남</option>
+            <option value="F" ${p.sex === 'F' ? 'selected' : ''}>여</option>
+            <option value="other" ${p.sex === 'other' ? 'selected' : ''}>기타</option>
+            <option value="unspecified" ${!p.sex || p.sex === 'unspecified' ? 'selected' : ''}>미입력</option>
+          </select></label>
+      </div>
+      <div class="form-error" id="pfError"></div>
+    </div>
+    <div class="modal-actions"><button type="button" class="btn ghost" data-modal-close>취소</button>
+    <button type="button" class="btn primary" id="btnSavePatient">저장</button></div>`, {
+    onMount(wrap) {
+      wrap.querySelector('#btnSavePatient').addEventListener('click', async () => {
+        const name = wrap.querySelector('#pfName').value.trim();
+        const employeeId = wrap.querySelector('#pfEmployeeId').value.trim();
+        const err = wrap.querySelector('#pfError');
+        if (!name) { err.textContent = '이름을 입력해 주세요.'; return; }
+        if (!employeeId) { err.textContent = '사번을 입력해 주세요.'; return; }
+        const dup = app.patients.find((x) => x.employeeId === employeeId && x.id !== p.id);
+        if (dup) { err.textContent = `같은 사번(${employeeId})의 환자가 이미 있습니다: ${dup.name}`; return; }
+        const saved = await app.store.savePatient({
+          ...(existing || {}),
+          name, employeeId,
+          birthDate: wrap.querySelector('#pfBirthDate').value || '',
+          sex: wrap.querySelector('#pfSex').value,
+        });
+        wrap.remove();
+        app.selectedPatientId = saved.id;
+        await reloadData(); renderPatientPanel(); renderDataPanel();
+        toast(existing ? '환자 정보가 수정되었습니다.' : '환자가 등록되었습니다.', 'ok');
+      });
+    },
+  });
+}
+
+/* ───────────────────────── 데이터 패널 ───────────────────────── */
+async function renderDataPanel() {
+  const snaps = await app.store.listSnapshots();
+  const log = app.store.migrationLog || [];
+  const body = $('#dataPanelBody');
+  const kind = app.store.storageKind === 'indexeddb' ? 'IndexedDB' : 'localStorage(폴백)';
+  body.innerHTML = `<div class="data-grid">
+    <div class="data-card">
+      <h4>저장 상태</h4>
+      <div class="small">저장 엔진: <b>${kind}</b> · 스키마 <b>v${SCHEMA_VERSION}</b> · 앱 <b>v${APP_VERSION}</b> (${APP_TAG})</div>
+      <div class="small">환자 <b>${app.patients.length}</b>명 · 평가 <b>${app.assessments.length}</b>건 · 스냅샷 <b>${snaps.length}</b>개</div>
+      <div class="btn-row">
+        <button class="btn small-btn" id="btnManualSnapshot" type="button">지금 스냅샷 만들기</button>
+        <button class="btn small-btn" id="btnExportAllCsv" type="button">전체 기록 CSV</button>
+      </div>
+      <div class="mig-log">비파괴 마이그레이션 기록: ${log.length ? log.map((l) => `v${l.from}→v${l.to} ${esc(l.name)}`).join(' / ') : '없음 (초기 설치 v' + SCHEMA_VERSION + ')'}<br>롤백: 이전 앱 버전은 README의 Git 태그 절차로 되돌릴 수 있고, 데이터는 schemaVersion 마이그레이션 또는 JSON 백업 복원으로 유지됩니다.</div>
+    </div>
+    <div class="data-card">
+      <h4>JSON 전체 백업 / 복원</h4>
+      <div class="small muted">환자·측정 이력·설정 전체를 하나의 JSON 파일로 저장합니다. 구버전 백업(schemaVersion 1·2)도 복원 시 자동으로 마이그레이션됩니다.</div>
+      <div class="btn-row">
+        <button class="btn primary small-btn" id="btnBackupJson" type="button">JSON 백업 다운로드</button>
+        <button class="btn small-btn" id="btnRestoreJson" type="button">JSON 복원</button>
+        <input type="file" id="inputRestoreJson" accept=".json,application/json" class="hidden">
+      </div>
+    </div>
+    <div class="data-card">
+      <h4>저장 모드</h4>
+      <div class="mode-toggle" id="storageModeToggle">
+        <button type="button" data-mode="owner" class="${app.settings.storageMode === 'owner' ? 'active' : ''}">본인용</button>
+        <button type="button" data-mode="share" class="${app.settings.storageMode === 'share' ? 'active' : ''}">공유용</button>
+      </div>
+      <div class="small muted" style="margin-top:6px">${esc(STORAGE_MODES[app.settings.storageMode].detail)}</div>
+    </div>
+    <div class="data-card">
+      <h4>자동 백업 스냅샷 (${snaps.length})</h4>
+      <div class="snap-list" id="snapshotList">${snaps.length ? snaps.slice(0, 8).map((s) => `<div class="snap-row"><span>${X.dateLabel(s.createdAt)}</span><span class="muted">${REASON_KO[s.reason] || s.reason} · ${s.counts.patients}명/${s.counts.assessments}건 · v${s.schemaVersion}</span><button class="btn small-btn" type="button" data-restore-snap="${s.id}">복원</button></div>`).join('') : '<span class="muted small">스냅샷이 없습니다.</span>'}</div>
+    </div>
+  </div>`;
+
+  $('#btnManualSnapshot').addEventListener('click', async () => {
+    await app.store.createSnapshot('manual', '수동 스냅샷');
+    await renderDataPanel();
+    toast('스냅샷을 만들었습니다.', 'ok');
+  });
+  $('#btnExportAllCsv').addEventListener('click', exportAllCsv);
+  $('#btnBackupJson').addEventListener('click', exportJsonBackup);
+  $('#btnRestoreJson').addEventListener('click', () => $('#inputRestoreJson').click());
+  $('#inputRestoreJson').addEventListener('change', async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (f) await handleRestoreFile(f);
+  });
+  $$('#storageModeToggle button').forEach((b) => b.addEventListener('click', async () => {
+    app.settings = await app.store.setSetting('storageMode', b.dataset.mode);
+    renderHeader(); renderDataPanel();
+    toast(`저장 모드: ${STORAGE_MODES[b.dataset.mode].label}`, 'ok');
+  }));
+  body.querySelectorAll('[data-restore-snap]').forEach((b) => b.addEventListener('click', () => {
+    const snap = snaps.find((s) => s.id === b.dataset.restoreSnap);
+    confirmModal({
+      title: '스냅샷으로 복원', body: `${X.dateLabel(snap.createdAt)} 스냅샷(${snap.counts.patients}명 / ${snap.counts.assessments}건)으로 현재 데이터를 되돌릴까요? 복원 전 현재 상태는 자동 스냅샷으로 먼저 보관됩니다.`,
+      confirmLabel: '복원',
+      onConfirm: async () => {
+        try {
+          const res = await app.store.restoreSnapshot(snap.id);
+          await reloadData(); renderHome();
+          toast(`스냅샷 복원 완료 (v${res.fromVersion}→v${res.applied.length ? SCHEMA_VERSION : res.fromVersion})`, 'ok', 3400);
+        } catch (e) { toast('복원 실패: ' + e.message, 'err', 4000); }
+      },
+    });
+  }));
+}
+
+async function exportJsonBackup() {
+  const bundle = await app.store.exportBundle();
+  const fn = `환자동작평가_백업_v${APP_VERSION}_${X.stamp()}.json`;
+  const text = JSON.stringify(bundle, null, 2);
+  X.downloadText(fn, text, 'application/json');
+  app.lastExport = { type: 'json', filename: fn, at: Date.now(), bytes: new Blob([text]).size };
+  showExportDone('JSON 전체 백업', fn, new Blob([text]).size);
+}
+
+function buildAllCsv() {
+  const cols = ['기록ID', '평가일시', '환자명', '사번', '생년월일', '성별', '평가유형', '구분', '항목', '좌우', '측정값', '단위', '정상 하한', '정상 상한', '정상 상한 대비 차이', '상태', '부족률(%)', 'CDC 참고치(°)', '좌우 차이(°)', '이전 대비 변화(°)', '통증 유무', '통증 부위', 'VAS', '메모'];
+  const rows = [cols];
+  const painLabel = (a) => (a.pain?.present === true ? '있음' : a.pain?.present === false ? '없음' : '미기록');
+  for (const a of app.assessments) {
+    const p = app.patients.find((x) => x.id === a.patientId) || {};
+    if (a.type === 'rom') {
+      const prev = findPreviousAssessment(a);
+      for (const r of buildRomRows(a, p, prev)) {
+        rows.push([a.id, X.dateLabel(a.createdAt), p.name || '', p.employeeId || '', p.birthDate || '', SEX_KO[p.sex] || '미입력', '관절가동범위(ROM)', VIEWS[r.view]?.nameKo || r.view, r.nameKo, r.side ? SIDE_KO[r.side] : '—', r.value, '°', r.aaosMin, r.aaosMax, r.diff, r.status, r.deficitPct, r.cdcAvg ?? '', r.sideDiff ?? '', r.prevDiff ?? '', painLabel(a), a.pain?.location || '', a.pain?.vas ?? '', a.pain?.memo || '']);
+      }
+    } else if (a.type === 'balance' && a.balance) {
+      for (const [ko, f] of [['오른발', a.balance.right], ['왼발', a.balance.left]]) {
+        rows.push([a.id, X.dateLabel(a.createdAt), p.name || '', p.employeeId || '', p.birthDate || '', SEX_KO[p.sex] || '미입력', '균형능력평가', ko, '밸런스 위험지수', '—', f.index, '점', '', '', '', f.tier, '', '', '', '', painLabel(a), a.pain?.location || '', a.pain?.vas ?? '', a.pain?.memo || '']);
+      }
+    }
+  }
+  return rows;
+}
+
+function exportAllCsv() {
+  const rows = buildAllCsv();
+  const fn = `환자동작평가_전체기록_${X.stamp()}.csv`;
+  const csv = X.toCsv(rows);
+  X.downloadText(fn, csv, 'text/csv;charset=utf-8');
+  app.lastExport = { type: 'csv-all', filename: fn, at: Date.now(), bytes: new Blob([csv]).size, bom: csv.charCodeAt(0) === 0xFEFF };
+  showExportDone('전체 기록 CSV (UTF-8 BOM)', fn, new Blob([csv]).size);
+}
+
+function showExportDone(kind, filename, size) {
+  openModal(`<h3>내보내기 완료 — ${esc(kind)}</h3>
+    <div class="modal-body">
+      <div class="info-box">저장 위치: <b>브라우저 기본 다운로드 폴더</b> (PC·휴대폰의 ‘다운로드’ 폴더)<br>파일명: <b id="exportFilename">${esc(filename)}</b>${size ? `<br>크기: ${Math.max(1, Math.round(size / 1024))} KB` : ''}</div>
+      <p class="muted small" style="margin-top:8px">파일이 보이지 않으면 브라우저의 다운로드 목록(오른쪽 위 ↓ 또는 공유 시트)을 확인해 주세요.</p>
+    </div>
+    <div class="modal-actions"><button type="button" class="btn primary" data-modal-close>확인</button></div>`);
+}
+
+async function handleRestoreFile(file) {
+  try {
+    const text = await file.text();
+    const bundle = JSON.parse(text);
+    const fromV = Number(bundle.schemaVersion);
+    if (!Number.isFinite(fromV) || fromV < MIN_SUPPORTED_SCHEMA || fromV > SCHEMA_VERSION) {
+      throw new Error(`지원하지 않는 스키마 버전입니다: ${bundle.schemaVersion ?? '없음'} (지원 v${MIN_SUPPORTED_SCHEMA}~v${SCHEMA_VERSION})`);
+    }
+    openModal(`<h3>JSON 백업 복원</h3><div class="modal-body">
+      <div class="info-box">파일: <b>${esc(file.name)}</b><br>스키마 v${fromV}${fromV < SCHEMA_VERSION ? ` → v${SCHEMA_VERSION} 자동 마이그레이션` : ''} · 앱 v${esc(bundle.appVersion || '-')}<br>환자 <b>${bundle.patients?.length || 0}명</b> · 평가 <b>${bundle.assessments?.length || 0}건</b> · 내보낸 시각 ${esc(bundle.exportedAt || '-')}</div>
+      <p class="muted small">복원 전에 현재 데이터를 자동 스냅샷으로 먼저 보관합니다. ‘병합 복원’은 같은 ID를 더 최신 updatedAt 기준으로 갱신합니다.</p></div>
+      <div class="modal-actions"><button type="button" class="btn ghost" data-modal-close>취소</button>
+      <button type="button" class="btn" id="btnImportMerge">병합 복원</button>
+      <button type="button" class="btn primary" id="btnImportReplace">전체 교체</button></div>`, {
+      onMount(wrap) {
+        const doImport = async (mode) => {
+          try {
+            const res = await app.store.importBundle(bundle, { mode });
+            wrap.remove();
+            await reloadData(); renderHome();
+            openModal(`<h3>복원 완료</h3><div class="modal-body"><div class="info-box">${mode === 'replace' ? '전체 교체' : '병합'} 복원 완료<br>추가 <b>${res.added}</b>건 · 갱신 <b>${res.updated}</b>건${res.migratedFrom ? `<br>마이그레이션: v${res.migratedFrom} → v${res.toVersion} (${res.applied.map((a) => esc(a.name)).join(', ')})` : ''}</div></div>
+              <div class="modal-actions"><button type="button" class="btn primary" data-modal-close>확인</button></div>`);
+          } catch (e) { toast('복원 실패: ' + e.message, 'err', 4000); }
+        };
+        wrap.querySelector('#btnImportMerge').addEventListener('click', () => doImport('merge'));
+        wrap.querySelector('#btnImportReplace').addEventListener('click', () => doImport('replace'));
+      },
+    });
+  } catch (e) {
+    toast('백업 파일을 읽을 수 없습니다: ' + e.message, 'err', 4200);
+  }
+}
+
+/* ───────────────────────── 설정 ───────────────────────── */
+function settingsHtml(prefix) {
+  const s = app.settings;
+  return `
+    <div class="set-group"><span>모델 선택 (MediaPipe Pose Landmarker)</span>
+      <div class="radio-inline">
+        <label><input type="radio" name="${prefix}model" data-setting="model" value="heavy" ${s.model === 'heavy' ? 'checked' : ''}> Heavy (정밀 · 기본)</label>
+        <label><input type="radio" name="${prefix}model" data-setting="model" value="full" ${s.model === 'full' ? 'checked' : ''}> Full (경량 · 느린 기기)</label>
+      </div>
+      <div class="set-note">${esc(MODEL_INFO[s.model].note)}</div>
+    </div>
+    <div class="set-group"><span>카메라</span>
+      <select data-setting="cameraId" id="${prefix}cameraSelect"><option value="">기본 카메라</option>${(app.cameraList || []).map((c) => `<option value="${esc(c.deviceId)}" ${s.cameraId === c.deviceId ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select>
+      <div class="focus-note">${esc(app.focusNote || '초점 고정: 카메라 시작 시 자동으로 focusMode: manual 적용을 시도합니다. 미지원 기기는 안내가 표시됩니다.')}</div>
+    </div>
+    <div class="set-row"><label class="set-label">좌우 반전</label><input type="checkbox" data-setting="mirror" ${s.mirror ? 'checked' : ''}></div>
+    <div class="set-row"><label class="set-label">음성 안내 (한국어 TTS)</label><input type="checkbox" data-setting="voice" ${s.voice ? 'checked' : ''}></div>
+    <div class="set-row"><label class="set-label">시뮬레이션(데모) 모드</label><input type="checkbox" data-setting="simulation" ${s.simulation ? 'checked' : ''}></div>
+    <div class="set-row"><label class="set-label">저장 모드</label>
+      <select data-setting="storageMode"><option value="owner" ${s.storageMode === 'owner' ? 'selected' : ''}>본인용 (IndexedDB + 스냅샷)</option><option value="share" ${s.storageMode === 'share' ? 'selected' : ''}>공유용 (이 기기 브라우저에만)</option></select></div>
+    <div class="set-note">신뢰도(visibility) &lt; ${s.visibilityThreshold} 관절점은 빨간 빈 점으로 표시하고 각도 계산에서 제외 · 좌표 스무딩 One Euro Filter · 3D 월드 랜드마크 각도 계산 · 영상은 저장하지 않습니다.</div>`;
+}
+
+async function setSetting(key, val) {
+  app.settings = await app.store.setSetting(key, val);
+  if (key === 'simulation' && $('#setupSimToggle')) $('#setupSimToggle').checked = !!val;
+  if (key === 'demoSpeed' && $('#setupDemoSpeed')) $('#setupDemoSpeed').value = String(val);
+}
+
+function bindSettings(container) {
+  if (!container || container.__bound) return;
+  container.__bound = true;
+  container.addEventListener('change', async (e) => {
+    const el = e.target.closest('[data-setting]');
+    if (!el) return;
+    const key = el.dataset.setting;
+    const val = el.type === 'checkbox' ? el.checked : el.value;
+    await setSetting(key, val);
+    container.querySelectorAll(`[data-setting="${key}"]`).forEach((x) => {
+      if (x === el) return;
+      if (x.type === 'checkbox') x.checked = !!val;
+      else if (x.type === 'radio') x.checked = (x.value === String(val));
+      else x.value = val;
+    });
+    if (key === 'model') {
+      const note = container.querySelector('.set-note');
+      if (note) note.textContent = MODEL_INFO[app.settings.model].note;
+      $('#hudModel').textContent = viewerState.source === 'sim' ? `${MODEL_INFO[app.settings.model].name} (시뮬레이션)` : MODEL_INFO[app.settings.model].name;
+    }
+    if (key === 'voice') app.audio.setVoice(!!val);
+    if (key === 'storageMode') { renderHeader(); if (app.screen === 'home') renderDataPanel(); }
+    if ((key === 'model' || key === 'cameraId') && viewerState.running && viewerState.source === 'camera') {
+      await restartViewerSource();
+    }
+  });
+}
+
+async function openSettingsModal() {
+  try { app.cameraList = await listVideoInputs(); } catch { app.cameraList = []; }
+  openModal(`<h3>설정</h3>
+    <div class="modal-body">
+      <div class="settings-body settings-light" id="settingsModalBody">${settingsHtml('sm_')}</div>
+      <div class="info-box">앱 버전 v${APP_VERSION} (${APP_TAG}) · 스키마 v${SCHEMA_VERSION} · 저장 엔진 ${app.store.storageKind} · 저장 모드 ${esc(STORAGE_MODES[app.settings.storageMode].label)} · 기준표 ${REFERENCE_VERSION}</div>
+    </div>
+    <div class="modal-actions"><button type="button" class="btn primary" data-modal-close>닫기</button></div>`, {
+    wide: true,
+    onMount(wrap) { bindSettings(wrap.querySelector('#settingsModalBody')); },
+  });
+}
+
+/* ───────────────────────── 준비 화면 ───────────────────────── */
+function startSetup(type) {
+  const patient = app.patients.find((p) => p.id === app.selectedPatientId);
+  if (!patient) {
+    toast('먼저 환자를 선택하거나 새로 등록해 주세요.', 'warn', 3000);
+    $('#patientPanel')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+  app.setup = { type, patientId: patient.id, views: type === 'rom' ? ['front'] : ['front'] };
+  renderSetup();
+  showScreen('setup');
+  window.scrollTo({ top: 0 });
+}
+
+function viewModeOf(views) {
+  if (views.length === 2) return 'both';
+  return views[0];
+}
+
+function renderSetup() {
+  const s = app.setup;
+  const patient = app.patients.find((p) => p.id === s.patientId);
+  $('#setupTitle').textContent = s.type === 'rom' ? '1번 관절가동범위 — 측정 준비' : '2번 균형능력평가 — 측정 준비';
+  $('#setupPatientName').textContent = `환자: ${patient.name} (사번 ${patient.employeeId})${patient.birthDate ? ` · ${patient.birthDate}` : ''}`;
+  const opts = $('#setupOptions');
+  if (s.type === 'rom') {
+    const vm = viewModeOf(s.views);
+    opts.innerHTML = `<div class="radio-cards" id="viewRadios">
+        <label class="radio-card"><input type="radio" name="romView" value="front" ${vm === 'front' ? 'checked' : ''}><div><b>앞모습 (${countMeasuredItems(['front'])}개 측정값)</b><span class="desc">어깨 외전·내전, 팔꿈치 운반각, 어깨 내·외회전, 전완 회내·회외, 고관절 외·내전, 체간 측굴 — 좌우 분리</span></div></label>
+        <label class="radio-card"><input type="radio" name="romView" value="side" ${vm === 'side' ? 'checked' : ''}><div><b>옆모습 (${countMeasuredItems(['side'])}개 측정값)</b><span class="desc">어깨 굴곡·신전, 팔꿈치 굴곡·신전, 고관절 굴곡·신전, 무릎 굴곡·신전, 발목 배측·족저굴곡, 체간 굴곡·신전, 경추 굴곡·신전 — 좌우 분리</span></div></label>
+        <label class="radio-card"><input type="radio" name="romView" value="both" ${vm === 'both' ? 'checked' : ''}><div><b>앞모습 → 옆모습 전체 (${countMeasuredItems(['front', 'side'])}개 측정값)</b><span class="desc">앞모습을 마친 뒤 옆모습으로 이어서 진행합니다. (기준 자세 등록 2회)</span></div></label>
+      </div>
+      <div class="order-preview" id="orderPreview"></div>`;
+    $$('input[name=romView]', opts).forEach((r) => r.addEventListener('change', () => {
+      s.views = r.value === 'both' ? ['front', 'side'] : [r.value];
+      updateOrderPreview();
+    }));
+    updateOrderPreview();
+  } else {
+    opts.innerHTML = `<ul class="check-list" style="margin-bottom:10px">
+        <li>오른발 외발서기 — 10초 (3·2·1 카운트다운 후 시작)</li>
+        <li>왼발 외발서기 — 10초</li>
+        <li>무게중심(CoM) 앞뒤·좌우 움직임(mm) · 유지 시간 · 흔들림 속도 기록</li>
+        <li>밸런스 위험지수(유지·경계·심각) · 위험순위 TOP3 · 좌우 비교 그래프 결과지</li>
+      </ul>
+      <p class="muted small">발을 바닥에서 떼고 한 발로 서서 유지합니다. 반대쪽 발이 바닥에 닿으면 그 시점까지의 시간으로 기록합니다. 측정 중에는 화면·음성으로 남은 시간을 안내합니다.</p>`;
+  }
+  $('#setupChecklist').innerHTML = [
+    '카메라 1대 — 골반 높이에 설치',
+    '머리부터 발끝까지 전신이 들어오는 거리 (약 2~3 m)',
+    '바닥에 발 위치 표시 금지 — 자연스러운 서기 자세',
+    '밝은 조명 · 카메라가 흔들리지 않게 고정',
+    '화면에는 환자 한 명만 서 있게',
+  ].map((t) => `<li>${t}</li>`).join('');
+  $('#setupFocusNote').textContent = '초점 고정: 실제 카메라 모드에서 시작 시 focusMode: manual 적용을 자동 시도하고, 지원하지 않는 기기는 화면에 안내를 표시합니다.';
+  $('#setupSimToggle').checked = !!app.settings.simulation;
+  $('#setupDemoSpeed').value = String(app.settings.demoSpeed || 1);
+}
+
+function updateOrderPreview() {
+  const host = $('#orderPreview');
+  if (!host) return;
+  const views = app.setup.views;
+  let html = '';
+  for (const v of views) {
+    const motions = listMotionsForView(v);
+    html += `<div class="op-view">${VIEWS[v].nameKo} — ${VIEWS[v].setupHint}</div>`;
+    let idx = 1;
+    html += `<div><span class="op-item">준비 자세</span>`;
+    for (const m of motions) {
+      if (m.bilateral) html += `<span class="op-item">${idx++}. ${esc(m.nameKo)} (왼쪽→오른쪽)</span>`;
+      else html += `<span class="op-item">${idx++}. ${esc(m.nameKo)}</span>`;
+    }
+    html += '</div>';
+  }
+  host.innerHTML = html;
+}
+
+/* ════════════════════════ 뷰어 (소스 · 루프 · 오버레이) ════════════════════════ */
+
+function setViewerMini(mini) {
+  const v = $('#viewer');
+  const btn = $('#btnViewerSize');
+  v.classList.toggle('full', !mini);
+  v.classList.toggle('mini', mini);
+  btn.setAttribute('aria-label', mini ? '뷰어 전체화면' : '뷰어 최소화');
+  btn.textContent = mini ? '▴ 전체화면' : '▾ 최소화';
+  if (mini) $('#settingsOverlay').classList.add('hidden');
+  app.viewerMini = mini;
+  requestAnimationFrame(() => drawViewer());
+}
+
+function closeAssessScreen() {
+  $('#assessScreen').classList.add('hidden');
+  $('#settingsOverlay').classList.add('hidden');
+  setViewerMini(false);
+  hideCountdown(); hideRecordedToast();
+}
+
+function stopViewerLoop() {
+  viewerState.running = false;
+  if (viewerState.rafId) cancelAnimationFrame(viewerState.rafId);
+  viewerState.rafId = 0;
+  clearTimeout(app._autoStartTimer);
+  stopStream(viewerState.stream); viewerState.stream = null;
+  const v = $('#video');
+  try { v.srcObject = null; } catch { /* noop */ }
+  v.classList.remove('mirror');
+}
+
+function setHudSim(sim) {
+  $('#hudSimBadge').classList.toggle('hidden', !sim);
+}
+
+function updateFocusNote(text) {
+  app.focusNote = text;
+  const el = $('#viewerSettingsBody .focus-note');
+  if (el) el.textContent = text;
+}
+
+function showCameraFailure(msg) {
+  const token = app.sessionToken;
+  openModal(`<h3>카메라를 시작할 수 없습니다</h3>
+    <div class="modal-body"><p>${esc(msg)}</p>
+      <p class="muted small">카메라가 없는 환경에서는 <b>시뮬레이션(데모) 모드</b>로 전환해 동일한 측정 흐름·결과지·내보내기를 그대로 확인할 수 있습니다.</p></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="btnCamFailAbort">측정 중단</button>
+      <button type="button" class="btn primary" id="btnCamFailSim">시뮬레이션 모드로 계속</button>
+    </div>`, {
+    onMount(wrap) {
+      wrap.querySelector('#btnCamFailAbort').addEventListener('click', () => { wrap.remove(); abortAssessment(true); });
+      wrap.querySelector('#btnCamFailSim').addEventListener('click', async () => {
+        wrap.remove();
+        await setSetting('simulation', true);
+        if (app.sessionToken !== token || !app.session) return;
+        await startViewerSource(token);
+        if (app.sessionToken === token && viewerState.running) beginSessionIfReady();
+      });
+    },
+  });
+}
+
+async function startViewerSource(token) {
+  stopViewerLoop();
+  const sim = !!app.settings.simulation;
+  viewerState.source = sim ? 'sim' : 'camera';
+  viewerState.filter.reset();
+  viewerState.frame = null;
+  viewerState.fps = 0; viewerState.ms = 0; viewerState.lastVideoTime = -1; viewerState.lastFrameTick = 0; viewerState.lastSimAt = 0;
+  viewerState.lowVisCount = 0;
+  viewerState.detected = false;
+  const model = MODEL_INFO[app.settings.model] || MODEL_INFO.heavy;
+  setHudSim(sim);
+
+  if (sim) {
+    viewerState.modelName = `${model.name} (시뮬레이션)`;
+    $('#hudModel').textContent = viewerState.modelName;
+    $('#video').classList.add('hidden');
+    $('#hudFocusBadge').classList.add('hidden');
+    $('#hudFps').textContent = 'FPS 0.0';
+    $('#hudMs').textContent = '0.0 ms';
+  } else {
+    $('#video').classList.remove('hidden');
+    $('#hudModel').textContent = `${model.name} 로딩…`;
+    setGuideStatus('자세 인식 모델과 카메라를 준비하는 중…', '');
+    try {
+      if (!viewerState.landmarker || viewerState.landmarkerModel !== app.settings.model) {
+        try { viewerState.landmarker?.close?.(); } catch { /* noop */ }
+        viewerState.landmarker = await createPoseLandmarker(app.settings.model);
+        viewerState.landmarkerModel = app.settings.model;
+      }
+    } catch (e) {
+      console.error('[viewer] 모델 로드 실패', e);
+      showCameraFailure(`자세 인식 모델을 불러오지 못했습니다: ${e?.message || e}`);
+      return;
+    }
+    if (app.sessionToken !== token || !app.session) return;
+    const res = await startCamera($('#video'), { deviceId: app.settings.cameraId });
+    if (app.sessionToken !== token || !app.session) { stopStream(res.stream); return; }
+    if (!res.ok) { showCameraFailure(res.focusDetail || '카메라를 시작할 수 없습니다.'); return; }
+    viewerState.stream = res.stream;
+    viewerState.vw = res.width || 1280; viewerState.vh = res.height || 720;
+    viewerState.modelName = model.name;
+    $('#hudModel').textContent = model.name;
+    const badge = $('#hudFocusBadge');
+    if (res.focus === 'applied') { badge.textContent = '초점 고정'; badge.classList.remove('hidden'); }
+    else badge.classList.add('hidden');
+    updateFocusNote(res.focusDetail);
+    await app.store.setSetting('focusModeTried', res.focus);
+    try { app.cameraList = await listVideoInputs(); } catch { /* noop */ }
+  }
+  viewerState.running = true;
+  viewerState.rafId = requestAnimationFrame(viewerLoop);
+}
+
+async function restartViewerSource() {
+  const token = app.sessionToken;
+  const s = app.session;
+  await startViewerSource(token);
+  if (app.session === s && s && s.phase === 'guide' && viewerState.running) {
+    setStartButton('시작', false);
+  }
+}
+
+function updateFps(now) {
+  if (viewerState.lastFrameTick) {
+    const dt = now - viewerState.lastFrameTick;
+    if (dt > 4 && dt < 2000) {
+      const inst = 1000 / dt;
+      viewerState.fps = viewerState.fps ? viewerState.fps * 0.85 + inst * 0.15 : inst;
+    }
+  }
+  viewerState.lastFrameTick = now;
+}
+
+function viewerLoop(now) {
+  if (!viewerState.running) return;
+  viewerState.rafId = requestAnimationFrame(viewerLoop);
+  let processedFrame = false;
+  let detected = false;
+  if (viewerState.source === 'sim') {
+    if (now - viewerState.lastSimAt >= 33) {
+      viewerState.lastSimAt = now;
+      const t0 = performance.now();
+      const frame = buildSimFrame(now);
+      const dt = performance.now() - t0;
+      viewerState.ms = viewerState.ms ? viewerState.ms * 0.85 + dt * 0.15 : dt;
+      registerFrame(frame, now);
+      processedFrame = true; detected = true;
+    }
+  } else {
+    const v = $('#video');
+    if (v.readyState >= 2 && v.currentTime !== viewerState.lastVideoTime && viewerState.landmarker) {
+      viewerState.lastVideoTime = v.currentTime;
+      const t0 = performance.now();
+      let res = null;
+      try { res = viewerState.landmarker.detectForVideo(v, now); } catch (e) { if (!viewerState._detectWarned) { viewerState._detectWarned = true; console.warn('[viewer] detectForVideo 오류', e); } }
+      const ms = performance.now() - t0;
+      viewerState.ms = viewerState.ms ? viewerState.ms * 0.85 + ms * 0.15 : ms;
+      processedFrame = true;
+      const lm = res?.landmarks?.[0]; const wl = res?.worldLandmarks?.[0];
+      if (lm && wl) { registerFrame({ image: lm, world: wl }, now); detected = true; }
+      else { viewerState.frame = null; viewerState.currentValue = null; const live = $('#liveAngle'); if (live) live.textContent = '—'; }
+    }
+  }
+  if (processedFrame) updateFps(now);
+  viewerState.detected = detected;
+  const det = $('#hudDetect');
+  if (det) { det.classList.toggle('hidden', !viewerState.running); det.textContent = detected ? '자세 감지됨' : '자세 없음'; det.classList.toggle('ok', detected); }
+  drawViewer();
+  $('#hudFps').textContent = `FPS ${viewerState.fps.toFixed(1)}`;
+  $('#hudMs').textContent = `${viewerState.ms.toFixed(1)} ms`;
+}
+
+function registerFrame(frame, now) {
+  const tSec = now / 1000;
+  const filtered = viewerState.filter.filter(frame, tSec);
+  viewerState.frame = filtered;
+  handlePoseFrame(now, filtered);
+}
+
+function drawViewer() {
+  const viewerEl = $('#viewer');
+  const canvas = $('#overlay');
+  const cw = viewerEl.clientWidth; const ch = viewerEl.clientHeight;
+  if (!cw || !ch) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pw = Math.round(cw * dpr); const ph = Math.round(ch * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw; canvas.height = ph;
+    canvas.style.width = cw + 'px'; canvas.style.height = ch + 'px';
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const rect = computeContainRect(cw, ch, viewerState.vw, viewerState.vh);
+  viewerState.contentRect = rect;
+  const s = app.session;
+  const motionId = s?.type === 'rom' ? (s.tasks?.[s.taskIndex]?.targets?.[s.targetIndex]?.motionId || null) : null;
+  const stats = drawPoseOverlay(ctx, {
+    cw, ch, image: viewerState.frame?.image || null, contentRect: rect,
+    visThreshold: app.settings.visibilityThreshold,
+    showSkeleton: app.settings.showSkeleton,
+    mirrored: !!app.settings.mirror,
+    sim: viewerState.source === 'sim',
+    motionId,
+  });
+  viewerState.overlayStats = stats;
+  viewerState.lowVisCount = stats.lowVisCount;
+  const v = $('#video');
+  v.classList.toggle('mirror', !!app.settings.mirror && viewerState.source === 'camera');
+}
+
+/* ── 시뮬레이션 프레임 ── */
+function buildSimFrame(now) {
+  const s = app.session;
+  if (!s) return simulatePose('front', null, null, 0);
+  if (s.type === 'rom') return simRomFrame(now, s);
+  return simBalanceFrame(now, s);
+}
+
+function simRomFrame(now, s) {
+  const t = s.tasks[s.taskIndex];
+  if (!t) return simulatePose('front', null, null, 0);
+  const view = t.view;
+  if (t.kind === 'calibrate') return simulatePose(view, null, null, 0);
+  const target = t.targets[s.targetIndex] || t.targets[0];
+  const motion = MOTIONS[target.motionId];
+  const targetVal = motion.sim[target.side || 'L'];
+  if (s.phase === 'guide' || s.phase === 'idle') return simulatePose(view, target.motionId, target.side, 0);
+  const speed = Math.max(1, app.settings.demoSpeed || 1);
+  const ease = (x) => { const c = Math.max(0, Math.min(1, x)); return c * c * (3 - 2 * c); };
+  const elapsed = Math.max(0, now - s.phaseStart);
+  const rampMove = 800 / speed; const rampFlex = 450 / speed;
+  let param;
+  if (motion.track === 'min') {
+    if (elapsed < rampFlex) param = 30 * ease(elapsed / rampFlex);
+    else if (elapsed < rampFlex + rampMove) param = 30 + (targetVal - 30) * ease((elapsed - rampFlex) / rampMove);
+    else param = targetVal;
+  } else if (elapsed < rampMove) {
+    param = targetVal * ease(elapsed / rampMove);
+  } else {
+    param = targetVal;
+  }
+  return simulatePose(view, target.motionId, target.side, param);
+}
+
+function balanceSway(foot, t) {
+  const p = foot === 'right'
+    ? { ml: 6.6, ap: 4.3, f1: 0.21, f2: 0.58, p1: 0.4, p2: 1.3, f3: 1.1 }
+    : { ml: 10.6, ap: 6.2, f1: 0.27, f2: 0.66, p1: 2.1, p2: 0.3, f3: 1.35 };
+  const w = 2 * Math.PI;
+  const ml = p.ml * Math.sin(w * p.f1 * t + p.p1) + 0.30 * p.ml * Math.sin(w * p.f2 * t + p.p2) + 0.10 * p.ml * Math.sin(w * p.f3 * t + 0.7);
+  const ap = p.ap * Math.sin(w * p.f1 * 0.9 * t + p.p1 * 1.6) + 0.28 * p.ap * Math.sin(w * p.f2 * 0.95 * t + p.p2 + 1.1) + 0.10 * p.ap * Math.sin(w * p.f3 * 0.9 * t + 2.0);
+  return { ml, ap };
+}
+
+function simBalanceFrame(now, s) {
+  const foot = s.feet[s.footIndex]?.foot;
+  if (s.phase === 'stance') {
+    const tSec = Math.min(12, Math.max(0, (now - s.phaseStart) / 1000));
+    const sw = balanceSway(foot, tSec);
+    return simulateBalancePose(foot, sw.ml, sw.ap);
+  }
+  if (s.phase === 'guide' || s.phase === 'countdown' || s.phase === 'transition' || s.phase === 'idle') {
+    return simulateBalancePose(foot || null, 0, 0);
+  }
+  return simulateBalancePose(null, 0, 0);
+}
+
+/* ── 뷰어 오버레이 조작 ── */
+let bigNoticeTimer = 0;
+function showBigNotice(text, ms = 900, isStart = false) {
+  const el = $('#countdown');
+  el.textContent = text;
+  el.classList.remove('hidden');
+  el.classList.toggle('start', isStart);
+  clearTimeout(bigNoticeTimer);
+  bigNoticeTimer = setTimeout(() => { el.classList.add('hidden'); el.classList.remove('start'); }, ms);
+}
+function showCountdown(text, isStart = false) {
+  const el = $('#countdown');
+  el.textContent = text;
+  el.classList.remove('hidden');
+  el.classList.toggle('start', isStart);
+}
+function hideCountdown() {
+  clearTimeout(bigNoticeTimer);
+  const el = $('#countdown');
+  el.classList.add('hidden'); el.classList.remove('start');
+}
+let recToastTimer = 0;
+function showRecordedToast(text) {
+  const el = $('#recordedToast');
+  el.textContent = text;
+  el.classList.remove('hidden');
+  clearTimeout(recToastTimer);
+  recToastTimer = setTimeout(() => el.classList.add('hidden'), 1300);
+}
+function hideRecordedToast() {
+  clearTimeout(recToastTimer);
+  $('#recordedToast').classList.add('hidden');
+}
+function setGuideStatus(text, kind = '') {
+  const el = $('#guideStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = `guide-status ${kind}`;
+}
+function setStartButton(label, disabled) {
+  const b = $('#btnStartMotion');
+  if (!b) return;
+  b.textContent = label;
+  b.disabled = !!disabled;
+}
+
+/* ════════════════════════ ROM 세션 ════════════════════════ */
+
+function startAssessment() {
+  const s = app.setup;
+  if (!s) return;
+  app.audio.unlock();
+  if (s.type === 'rom') {
+    app.session = {
+      type: 'rom', mode: 'new', patientId: s.patientId, views: [...s.views],
+      tasks: buildTasks(s.views), taskIndex: 0, targetIndex: 0,
+      results: [], baselines: {}, phase: 'idle', phaseStart: 0, startedAt: nowIso(),
+      currentValue: null, calibFrames: [], startValue: null, extreme: null, lastImprove: 0, trackingStartAt: 0,
+    };
+  } else {
+    app.session = {
+      type: 'balance', mode: 'new', patientId: s.patientId, views: ['front'],
+      feet: [{ foot: 'right', label: '오른발' }, { foot: 'left', label: '왼발' }],
+      footIndex: 0, feetResults: {}, phase: 'idle', phaseStart: 0, startedAt: nowIso(),
+      traj: [], refCom: null, footDownSince: null, lastSampleAt: 0,
+    };
+  }
+  enterAssessScreenAndStart();
+}
+
+async function enterAssessScreenAndStart() {
+  app.sessionToken = (app.sessionToken || 0) + 1;
+  const token = app.sessionToken;
+  $('#assessScreen').classList.remove('hidden');
+  setViewerMini(false);
+  $('#settingsOverlay').classList.add('hidden');
+  hideRecordedToast(); hideCountdown();
+  const toastRoot = $('#toastRoot');
+  if (toastRoot) toastRoot.innerHTML = '';
+  app.result && (app.result.selectedForRemeasure = app.result.selectedForRemeasure || new Set());
+  const scroller = $('#sessionPanel');
+  if (scroller) scroller.scrollTop = 0;
+  renderSessionPanel();
+  setStartButton('준비 중…', true);
+  await startViewerSource(token);
+  if (app.sessionToken !== token || !app.session) return;
+  if (viewerState.running) beginSessionIfReady();
+}
+
+function beginSessionIfReady() {
+  const s = app.session;
+  if (!s) return;
+  if (s.type === 'rom') beginTask();
+  else beginBalanceFoot();
+}
+
+function currentPatient() {
+  return app.patients.find((p) => p.id === (app.session?.patientId || app.result?.assessment?.patientId)) || null;
+}
+
+function speakTextFor(t, motion, side) {
+  if (t.kind === 'calibrate') return t.guide;
+  return `${side ? SIDE_KO[side] + ' ' : ''}${motion.nameKo}. ${formatGuide(motion, side)}`;
+}
+
+function beginTask() {
+  const s = app.session;
+  const t = s.tasks[s.taskIndex];
+  if (!t) return;
+  s.phase = 'guide'; s.phaseStart = performance.now();
+  s.startValue = null; s.extreme = null; s.currentValue = null;
+  setStartButton('시작', false);
+  hideRecordedToast(); hideCountdown();
+  renderGuide();
+  renderSessionPanel();
+  if (t.kind === 'calibrate') {
+    app.audio.speak(t.guide);
+  } else {
+    const tg = t.targets[s.targetIndex];
+    const m = MOTIONS[tg.motionId];
+    app.audio.speak(speakTextFor(t, m, tg.side));
+  }
+  setGuideStatus('안내를 듣고 준비되면 아래 ‘시작’을 누르세요.');
+  if (app.settings.simulation && app.settings.demoAutoStart) scheduleAutoStart();
+}
+
+function beginTarget() {
+  beginTask();
+}
+
+function scheduleAutoStart() {
+  clearTimeout(app._autoStartTimer);
+  const token = app.sessionToken;
+  app._autoStartTimer = setTimeout(() => {
+    if (app.sessionToken !== token) return;
+    const s = app.session;
+    if (!s || s.phase !== 'guide') return;
+    if (!(app.settings.simulation && app.settings.demoAutoStart)) return;
+    startCurrentTask();
+  }, 360);
+}
+
+function renderGuide() {
+  const s = app.session;
+  const t = s.tasks[s.taskIndex];
+  if (!t) return;
+  const total = s.tasks.length;
+  const stepEl = $('#guideStep');
+  stepEl.textContent = `${s.taskIndex + 1} / ${total} · ${VIEWS[t.view].nameKo}${t.kind === 'calibrate' ? ' · 기준 자세' : ''}`;
+  if (t.kind === 'calibrate') {
+    $('#guideTitle').textContent = '준비 자세';
+    $('#guideSub').textContent = `${VIEWS[t.view].nameKo} · 기준 자세 등록`;
+    $('#guideText').textContent = t.guide;
+    $('#guideTip').textContent = t.detail;
+    $('#guideLive').classList.add('hidden');
+  } else {
+    const tg = t.targets[s.targetIndex];
+    const m = MOTIONS[tg.motionId];
+    $('#guideTitle').textContent = t.isGroup ? `${t.title}` : `${m.nameKo}${tg.side ? ` · ${SIDE_KO[tg.side]}` : ''}`;
+    $('#guideSub').textContent = t.isGroup
+      ? `${m.nameKo} · ${VIEWS[t.view].nameKo}`
+      : `${VIEWS[t.view].nameKo} · ${m.nameEn}${tg.side ? ` ${SIDE_EN[tg.side]}` : ''}`;
+    $('#guideText').textContent = formatGuide(m, tg.side);
+    const sideHint = t.view === 'side' && tg.side ? ' · 옆모습: 측정할 쪽이 카메라를 향하게' : '';
+    $('#guideTip').textContent = `기준 ${m.aaosNote} · ${m.tip}${sideHint}`;
+    $('#guideLive').classList.remove('hidden');
+    $('#liveAngle').textContent = '—';
+  }
+}
+
+function startCurrentTask() {
+  const s = app.session;
+  if (!s) return;
+  app.audio.unlock();
+  if (s.type === 'balance') { startBalanceFlow(); return; }
+  const t = s.tasks[s.taskIndex];
+  if (!t || s.phase !== 'guide') return;
+  clearTimeout(app._autoStartTimer);
+  if (t.kind === 'calibrate') {
+    s.phase = 'calibrating'; s.phaseStart = performance.now(); s.calibFrames = [];
+    app.audio.speak('기준 자세를 등록합니다. 그 자세 그대로 서 계세요.');
+    setGuideStatus('기준 자세를 등록하는 중… 잠시 그대로 서 주세요.', 'ok');
+    setStartButton('등록 중…', true);
+    showBigNotice('기준 자세', 800, false);
+  } else {
+    const tg = t.targets[s.targetIndex];
+    const m = MOTIONS[tg.motionId];
+    s.phase = 'armed'; s.phaseStart = performance.now(); s.startValue = null; s.extreme = null;
+    app.audio.speak('시작');
+    app.lastAnnouncement = { text: '시작', at: Date.now() };
+    showBigNotice('시작!', 900, true);
+    setGuideStatus('움직임을 감지하고 있습니다…', '');
+    setStartButton('측정 중…', true);
+  }
+}
+
+function handlePoseFrame(now, fr) {
+  const s = app.session;
+  if (!s) return;
+  if (s.type === 'rom') {
+    const t = s.tasks[s.taskIndex];
+    if (!t) return;
+    if (t.kind === 'calibrate') {
+      if (s.phase === 'calibrating') {
+        s.calibFrames.push(fr.world);
+        if (now - s.phaseStart >= 900) finishCalibration(now);
+      }
+      return;
+    }
+    const target = t.targets[s.targetIndex];
+    const motion = MOTIONS[target.motionId];
+    const baseline = s.baselines[t.view] || null;
+    const raw = computeRaw(fr.world, baseline, app.settings.visibilityThreshold);
+    const value = computeAngle(motion, target.side, raw, baseline);
+    s.currentValue = value;
+    s.lastRaw = raw;
+    const live = $('#liveAngle');
+    if (live) live.textContent = value == null ? '—' : `${Math.round(value)}°`;
+    processRomValue(now, value, motion, target, s, t);
+  } else if (s.type === 'balance') {
+    if (s.phase === 'stance') processBalanceFrame(now, fr);
+  }
+}
+
+function finishCalibration(now) {
+  const s = app.session;
+  const t = s.tasks[s.taskIndex];
+  const frames = s.calibFrames.splice(0);
+  const baseline = buildBaselineFromFrames(frames);
+  if (!baseline || frames.length < 3) {
+    s.phase = 'guide';
+    setGuideStatus('관절점 신뢰도가 낮아 기준 자세를 등록하지 못했습니다. 전신이 보이게 조정한 뒤 다시 시작해 주세요.', 'warn');
+    setStartButton('시작', false);
+    if (app.settings.simulation && app.settings.demoAutoStart) scheduleAutoStart();
+    return;
+  }
+  s.baselines[t.view] = baseline;
+  s.phase = 'recorded'; s.phaseStart = now;
+  app.audio.beep(1040, 0.14);
+  app.audio.flash('#e6fffa', 240);
+  showRecordedToast(`${VIEWS[t.view].nameKo} 기준 자세 등록 완료`);
+  setGuideStatus('기준 자세가 등록되었습니다.', 'ok');
+  setStartButton('등록 완료', true);
+  renderSessionPanel();
+  const token = app.sessionToken;
+  setTimeout(() => {
+    if (app.session !== s || app.sessionToken !== token) return;
+    s.taskIndex += 1; s.targetIndex = 0;
+    if (s.taskIndex >= s.tasks.length) finishSession(); else beginTask();
+  }, 550);
+}
+
+function processRomValue(now, value, motion, target, s, t) {
+  if (s.phase === 'armed') {
+    if (now - s.phaseStart > 25000) {
+      s.phase = 'guide';
+      setGuideStatus('움직임이 감지되지 않았습니다. 자세를 확인한 뒤 다시 ‘시작’을 눌러 주세요.', 'warn');
+      setStartButton('시작', false);
+      if (app.settings.simulation && app.settings.demoAutoStart) scheduleAutoStart();
+      return;
+    }
+    if (value == null) return;
+    if (s.startValue == null) s.startValue = value;
+    const span = Math.abs(motion.aaos[1] - motion.aaos[0]) || 20;
+    const startTh = motion.track === 'min' ? 8 : Math.max(3, Math.min(12, span * 0.08));
+    let moved;
+    if (motion.track === 'min') moved = (value - s.startValue) >= startTh;
+    else if (motion.staticOk) moved = value >= 2;
+    else moved = (value - s.startValue) >= startTh;
+    if (moved) {
+      s.phase = 'tracking'; s.trackingStartAt = now;
+      s.extreme = value; s.lastImprove = now;
+      setGuideStatus('최대 자세에서 약 1초 정지하면 자동으로 기록됩니다.', 'ok');
+      setStartButton('측정 중…', true);
+    }
+    return;
+  }
+  if (s.phase === 'tracking') {
+    if (value == null) return;
+    if (motion.track === 'min') {
+      if (value < s.extreme - 0.25) { s.extreme = value; s.lastImprove = now; }
+    } else if (value > s.extreme + 0.25) { s.extreme = value; s.lastImprove = now; }
+    const stable = now - s.lastImprove;
+    if (stable >= HOLD_MS && now - s.trackingStartAt >= HOLD_MS) {
+      recordRomValue(now, motion, target, t, s);
+    }
+  }
+}
+
+function recordRomValue(now, motion, target, t, s) {
+  const rounded = Math.round(s.extreme);
+  s.results.push({ motionId: target.motionId, side: target.side || null, view: t.view, value: rounded, recordedAt: nowIso() });
+  s.phase = 'recorded'; s.phaseStart = now;
+  app.audio.shutter();
+  app.audio.flash('#ffffff', 420);
+  const label = `${motion.nameKo}${target.side ? ` · ${SIDE_KO[target.side]}` : ''}`;
+  showRecordedToast(`기록 ${label} — ${rounded}°`);
+  setGuideStatus(`기록되었습니다: ${rounded}°`, 'ok');
+  setStartButton('기록 완료', true);
+  const live = $('#liveAngle'); if (live) live.textContent = `${rounded}°`;
+  renderSessionPanel();
+  const token = app.sessionToken;
+  setTimeout(() => {
+    if (app.session !== s || app.sessionToken !== token) return;
+    advanceTarget();
+  }, 650);
+}
+
+function advanceTarget() {
+  const s = app.session;
+  if (!s) return;
+  const t = s.tasks[s.taskIndex];
+  if (s.targetIndex + 1 < t.targets.length) {
+    s.targetIndex += 1;
+    beginTarget();
+    return;
+  }
+  s.taskIndex += 1; s.targetIndex = 0;
+  if (s.taskIndex >= s.tasks.length) { finishSession(); return; }
+  beginTask();
+}
+
+/* ════════════════════════ 균형 세션 ════════════════════════ */
+
+function beginBalanceFoot() {
+  const s = app.session;
+  s.phase = 'guide'; s.phaseStart = performance.now();
+  s.traj = []; s.refCom = null; s.footDownSince = null; s.lastSampleAt = 0;
+  const f = s.feet[s.footIndex];
+  hideRecordedToast();
+  showCountdownForGuide(f);
+  setStartButton('시작', false);
+  renderSessionPanel();
+  app.audio.speak(`${f.label}로 서 주세요. 반대쪽 발을 바닥에서 떼고, 준비되면 시작을 눌러 주세요. 10초 동안 유지합니다.`);
+  setGuideStatus('준비되면 아래 ‘시작’을 누르세요.');
+  if (app.settings.simulation && app.settings.demoAutoStart) scheduleAutoStart();
+}
+
+function showCountdownForGuide(f) {
+  $('#guideStep').textContent = `${app.session.footIndex + 1} / ${app.session.feet.length} · 외발서기`;
+  $('#guideTitle').textContent = `${f.label} 외발서기 (10초)`;
+  $('#guideSub').textContent = `${f.label}로 서기 · 반대쪽 발은 바닥에서 떼기`;
+  $('#guideText').textContent = `${f.label}로 서서 반대쪽 발을 바닥에서 떼고, 흔들리지 않게 최대 10초 동안 유지해 주세요.`;
+  $('#guideTip').textContent = '‘시작’을 누르면 3·2·1 카운트다운 후 측정이 시작됩니다 · 반대쪽 발이 바닥에 닿으면 그 시점까지 기록';
+  $('#guideText').classList.remove('hidden');
+  $('#guideTip').classList.remove('hidden');
+  $('#guideSub').classList.remove('hidden');
+  $('#guideLive').classList.add('hidden');
+  hideCountdown();
+}
+
+function startBalanceFlow() {
+  const s = app.session;
+  if (!s || s.phase !== 'guide') return;
+  app.audio.unlock();
+  clearTimeout(app._autoStartTimer);
+  s.phase = 'countdown'; s.phaseStart = performance.now();
+  const token = app.sessionToken;
+  let n = 3;
+  const tick = () => {
+    if (app.session !== s || app.sessionToken !== token) return;
+    if (n > 0) {
+      showCountdown(String(n));
+      app.audio.beep(660, 0.12);
+      app.audio.speak(['삼', '이', '일'][3 - n]);
+      setGuideStatus(`카운트다운 ${n}…`, 'ok');
+      n -= 1;
+      setTimeout(tick, 750);
+    } else {
+      showCountdown('시작!', true);
+      setTimeout(() => { if (app.session === s && s.phase === 'stance') showCountdown('10.0'); }, 620);
+      app.audio.beep(990, 0.2);
+      app.audio.speak('시작');
+      app.lastAnnouncement = { text: '시작', at: Date.now() };
+      s.phase = 'stance'; s.phaseStart = performance.now();
+      s.traj = []; s.refCom = null; s.footDownSince = null; s.lastSampleAt = 0;
+      $('#guideText').classList.add('hidden'); $('#guideTip').classList.add('hidden'); $('#guideSub').classList.add('hidden');
+      setGuideStatus('외발서기 유지 중…', 'ok');
+      setStartButton('측정 중…', true);
+      renderSessionPanel();
+    }
+  };
+  tick();
+}
+
+function processBalanceFrame(now, fr) {
+  const s = app.session;
+  const f = s.feet[s.footIndex];
+  const elapsed = (now - s.phaseStart) / 1000;
+  if (elapsed >= 10) { endBalanceStance(10); return; }
+  const com = computeCenterOfMass(fr.world, app.settings.visibilityThreshold);
+  if (com) {
+    if (!s.refCom) s.refCom = { x: com.x, z: com.z };
+    const ml = (com.x - s.refCom.x) * 1000;
+    const ap = (com.z - s.refCom.z) * 1000;
+    if (now - s.lastSampleAt >= 33) {
+      s.traj.push([Math.round(elapsed * 100) / 100, Math.round(ml * 10) / 10, Math.round(ap * 10) / 10]);
+      s.lastSampleAt = now;
+    }
+  }
+  if (viewerState.source === 'camera' && fr.image) {
+    const stanceIdx = f.foot === 'right' ? 28 : 27;
+    const liftedIdx = f.foot === 'right' ? 27 : 28;
+    const sy = fr.image[stanceIdx]?.y; const ly = fr.image[liftedIdx]?.y;
+    if (sy != null && ly != null) {
+      if (ly > sy - 0.055) {
+        if (!s.footDownSince) s.footDownSince = now;
+        if (now - s.footDownSince > 350) {
+          setGuideStatus('발이 바닥에 닿아 측정을 종료했습니다.', 'warn');
+          endBalanceStance(elapsed);
+          return;
+        }
+      } else s.footDownSince = null;
+    }
+  }
+  const remain = Math.max(0, 10 - elapsed);
+  showCountdown(remain.toFixed(1));
+  setGuideStatus(`외발서기 유지 중… 남은 시간 ${remain.toFixed(1)}초`, 'ok');
+}
+
+function endBalanceStance(duration) {
+  const s = app.session;
+  if (!s || s.phase !== 'stance') return;
+  s.phase = 'transition';
+  app.audio.beep(1040, 0.18);
+  const f = s.feet[s.footIndex];
+  const dur = Math.round(Math.min(10, Math.max(0, duration)) * 100) / 100;
+  s.feetResults[f.foot] = { duration: dur, trajectory: s.traj.slice() };
+  hideCountdown();
+  showRecordedToast(`${f.label} 기록 완료 — ${dur.toFixed(1)}초`);
+  setGuideStatus(`${f.label} 기록 완료: ${dur.toFixed(1)}초`, 'ok');
+  renderSessionPanel();
+  const token = app.sessionToken;
+  setTimeout(() => {
+    if (app.session !== s || app.sessionToken !== token) return;
+    if (s.footIndex + 1 < s.feet.length) { s.footIndex += 1; beginBalanceFoot(); }
+    else finishSession();
+  }, 1000);
+}
+
+/* ════════════════════════ 세션 패널 (최소화 시 보임) ════════════════════════ */
+
+function renderSessionPanel() {
+  const s = app.session;
+  const panel = $('#sessionPanel');
+  if (!s || !panel) return;
+  const patient = app.patients.find((p) => p.id === s.patientId);
+  if (s.type === 'rom') {
+    const t = s.tasks[s.taskIndex];
+    const total = s.tasks.length;
+    const resMap = new Map(s.results.map((r) => [`${r.motionId}__${r.side || 'N'}`, r.value]));
+    let items = '';
+    for (const task of s.tasks) {
+      const isCurrentTask = task === t;
+      if (task.kind === 'calibrate') {
+        items += `<li class="task-item ${s.baselines[task.view] ? 'done' : 'ready'} ${isCurrentTask && !task.targets.length && task.kind === 'calibrate' ? 'current' : ''}"><span class="ti-name">${VIEWS[task.view].nameKo} · 준비 자세</span><span class="ti-val">${s.baselines[task.view] ? '기준 등록' : '—'}</span></li>`;
+        continue;
+      }
+      for (const tg of task.targets) {
+        const key = `${tg.motionId}__${tg.side || 'N'}`;
+        const m = MOTIONS[tg.motionId];
+        const isCur = isCurrentTask && (task.isGroup || task.targets[s.targetIndex] === tg);
+        const val = resMap.get(key);
+        items += `<li class="task-item ${val != null ? 'done' : ''} ${isCur ? 'current' : ''}"><span class="ti-name">${m.nameKo}${tg.side ? ` · ${SIDE_KO[tg.side]}` : ''}</span><span class="ti-val">${val != null ? `${val}°` : '—'}</span></li>`;
+      }
+    }
+    const curTitle = t ? (t.kind === 'calibrate' ? `${VIEWS[t.view].nameKo} · 준비 자세` : t.isGroup ? t.title : `${t.title}${t.side ? ` · ${SIDE_KO[t.side]}` : ''}`) : '';
+    panel.innerHTML = `<div class="sp-head"><span class="chip">환자 ${esc(patient?.name || '')}</span><h2>관절가동범위 측정${s.mode === 'remeasure' ? ' (재측정)' : ''}</h2></div>
+      <div class="sp-progress">단계 ${s.taskIndex + 1} / ${total} · ${esc(curTitle)} · 기록 ${s.results.length}개</div>
+      <p class="sp-note">뷰어가 최소화되었습니다. 우측 하단 뷰어의 ‘▴ 전체화면’을 누르면 다시 크게 볼 수 있습니다.</p>
+      <ol class="task-list">${items}</ol>`;
+  } else {
+    const f = s.feet[s.footIndex];
+    const rows = s.feet.map((ft, i) => {
+      const r = s.feetResults[ft.foot];
+      const cur = i === s.footIndex && s.phase !== 'transition' && s.phase !== 'done';
+      return `<li class="task-item ${r ? 'done' : ''} ${cur ? 'current' : ''}"><span class="ti-name">${ft.label} 외발서기 (10초)</span><span class="ti-val">${r ? `${r.duration.toFixed(1)}초` : '—'}</span></li>`;
+    }).join('');
+    panel.innerHTML = `<div class="sp-head"><span class="chip">환자 ${esc(patient?.name || '')}</span><h2>균형능력평가</h2></div>
+      <div class="sp-progress">${f.label} · ${s.feet.length}번 중 ${s.footIndex + 1}번째 · 상태: ${esc(s.phase)}</div>
+      <p class="sp-note">뷰어가 최소화되었습니다. 우측 하단 뷰어의 ‘▴ 전체화면’을 누르면 다시 크게 볼 수 있습니다.</p>
+      <ol class="task-list">${rows}</ol>`;
+  }
+}
+
+/* ════════════════════════ 세션 종료 · 저장 ════════════════════════ */
+
+async function finishSession() {
+  const s = app.session;
+  if (!s) return;
+  const token = app.sessionToken;
+  s.phase = 'done';
+  hideCountdown(); hideRecordedToast();
+  stopViewerLoop();
+  let saved;
+  if (s.type === 'rom') {
+    if (s.mode === 'remeasure') {
+      const base = app.result.assessment;
+      base.items = base.items.map((it) => {
+        const nv = s.results.find((r) => r.motionId === it.motionId && (r.side || null) === (it.side || null));
+        if (!nv) return it;
+        base.editHistory = [...(base.editHistory || []), { at: nowIso(), type: 'remeasure', rowId: `${it.motionId}__${it.side || 'N'}`, from: it.value, to: nv.value }];
+        return { ...it, value: nv.value, recordedAt: nv.recordedAt, editedAt: nowIso() };
+      });
+      base.updatedAt = nowIso();
+      saved = await app.store.saveAssessment(base);
+      app.session = null;
+      closeAssessScreen();
+      await reloadData();
+      openResult(saved.id);
+      toast('재측정 완료 — 선택 항목 값이 갱신되었습니다.', 'ok');
+      app.audio.speak('재측정이 완료되었습니다.');
+      app.audio.flash('#d6fff2', 420);
+      return;
+    }
+    const assessment = {
+      type: 'rom', patientId: s.patientId, views: [...new Set(s.tasks.map((t) => t.view))],
+      items: s.results.slice(), pain: emptyPain(), editHistory: [],
+      schemaVersion: SCHEMA_VERSION, appVersion: APP_VERSION,
+    };
+    saved = await app.store.saveAssessment(assessment);
+  } else {
+    const right = s.feetResults.right || { duration: 0, trajectory: [] };
+    const left = s.feetResults.left || { duration: 0, trajectory: [] };
+    const result = buildBalanceResult(right, left);
+    const balance = {
+      ...result,
+      duration: { right: right.duration, left: left.duration },
+      trajectories: {
+        right: downsampleTrajectory(right.trajectory, 80),
+        left: downsampleTrajectory(left.trajectory, 80),
+      },
+    };
+    const assessment = {
+      type: 'balance', patientId: s.patientId, views: ['front'], items: [],
+      pain: emptyPain(), editHistory: [], balance,
+      schemaVersion: SCHEMA_VERSION, appVersion: APP_VERSION,
+    };
+    saved = await app.store.saveAssessment(assessment);
+  }
+  app.session = null;
+  closeAssessScreen();
+  await reloadData();
+  openResult(saved.id);
+  app.audio.speak('측정이 완료되었습니다.');
+  app.audio.flash('#d6fff2', 420);
+  if (typeof app.onSessionFinished === 'function') app.onSessionFinished(saved);
+}
+
+async function abortAssessment(skipConfirm = false) {
+  const s = app.session;
+  if (!s) return;
+  const doAbort = () => {
+    app.sessionToken = (app.sessionToken || 0) + 1;
+    clearTimeout(app._autoStartTimer);
+    app.session = null;
+    stopViewerLoop();
+    closeAssessScreen();
+    app.audio.stopSpeech();
+    if (app.result?.assessment) { showScreen('result'); renderResultScreen(); } else { showScreen(app.setup ? 'setup' : 'home'); }
+  };
+  if (skipConfirm) { doAbort(); return; }
+  confirmModal({
+    title: '측정을 중단할까요?',
+    body: s.mode === 'remeasure' ? '이번 재측정에서 새로 기록한 값은 버려지고 기존 값이 유지됩니다.' : '지금까지 기록한 값은 저장되지 않습니다.',
+    confirmLabel: '중단', cancelLabel: '계속 측정', danger: true,
+    onConfirm: doAbort,
+  });
+}
+
+/* ════════════════════════ 결과지 ════════════════════════ */
+
+function findPreviousAssessment(assessment) {
+  const older = app.assessments.filter((a) => a.patientId === assessment.patientId && a.type === assessment.type && a.id !== assessment.id && (a.createdAt || '') < (assessment.createdAt || ''));
+  older.sort((x, y) => (y.createdAt || '').localeCompare(x.createdAt || ''));
+  return older[0] || null;
+}
+
+function rebuildBalanceFromAssessment(a) {
+  const b = a.balance;
+  if (!b) return null;
+  return buildBalanceResult(
+    { duration: b.duration?.right ?? b.right?.duration ?? 0, trajectory: b.trajectories?.right || [] },
+    { duration: b.duration?.left ?? b.left?.duration ?? 0, trajectory: b.trajectories?.left || [] },
+  );
+}
+
+function openResult(assessmentId) {
+  const assessment = app.assessments.find((a) => a.id === assessmentId);
+  if (!assessment) return;
+  const patient = app.patients.find((p) => p.id === assessment.patientId) || null;
+  const prev = findPreviousAssessment(assessment);
+  const selected = new Set();
+  app.result = {
+    assessment, patient, prev, rows: null, balance: null,
+    selectedForRemeasure: selected,
+  };
+  showScreen('result');
+  renderResultScreen();
+}
+
+function painCardHtml(assessment) {
+  const p = assessment.pain || {};
+  const on = p.present === true;
+  return `<section class="pain-card" id="painCard">
+    <h3>통증 확인 (측정 후 치료사가 기록)</h3>
+    <div class="pain-row">
+      <label class="pain-radio"><input type="radio" name="painPresent" value="yes" ${on ? 'checked' : ''}> 통증 있음</label>
+      <label class="pain-radio"><input type="radio" name="painPresent" value="no" ${p.present === false ? 'checked' : ''}> 통증 없음</label>
+      <span class="muted small">통증 여부·부위·VAS를 별도로 기록합니다. 진단·치료 권고 표현은 사용하지 않습니다.</span>
+      <span class="pain-saved" id="painSaved"></span>
+    </div>
+    <div class="pain-fields ${on ? '' : 'hidden'}" id="painFields">
+      <label>부위 <input type="text" id="painLocation" class="input" value="${esc(p.location || '')}" placeholder="예: 오른쪽 앞어깨"></label>
+      <label>VAS <input type="number" id="painVas" class="input" min="0" max="10" step="1" value="${p.vas ?? ''}" placeholder="0–10"> / 10</label>
+      <label>메모 <input type="text" id="painMemo" class="input" value="${esc(p.memo || '')}" placeholder="예: 통증 유발 동작·양상"></label>
+      <button type="button" class="btn small-btn" id="btnSavePain">통증 기록 저장</button>
+    </div>
+  </section>`;
+}
+
+function romResultHtml(R) {
+  const { assessment, patient, prev, rows } = R;
+  const sum = summarizeRom(rows);
+  const viewsLabel = (assessment.views || []).map((v) => VIEWS[v]?.nameKo || v).join(' → ');
+  const age = ageFromBirth(patient?.birthDate);
+  const selected = R.selectedForRemeasure || new Set();
+  const badge = (st, pct) => (st === '정상' ? 'status-normal' : st === '증가' ? 'status-increase' : (pct >= 50 ? 'status-limit' : 'status-warn'));
+  const rowsHtml = rows.map((r) => {
+    const diffCls = r.diff < 0 ? 'diff-neg' : r.diff > 0 ? 'diff-pos' : 'diff-zero';
+    const diffTxt = `${r.diff > 0 ? '+' : ''}${r.diff}°`;
+    return `<tr data-row-id="${r.rowId}" class="${selected.has(r.rowId) ? 'selected-row' : ''}">
+      <td class="no-print col-check"><input type="checkbox" class="remeasure-check" data-row-id="${r.rowId}" ${selected.has(r.rowId) ? 'checked' : ''} aria-label="재측정 선택 ${esc(r.nameKo)}"></td>
+      <td><span class="item-name">${esc(r.nameKo)}${r.side ? `<span class="side-chip">${SIDE_KO[r.side]}</span>` : ''}</span><span class="item-view">${VIEWS[r.view]?.nameKo || r.view} · ${esc(r.nameEn)}</span></td>
+      <td class="num"><button type="button" class="value-btn ${r.editedAt ? 'edited' : ''}" data-edit-row="${r.rowId}" title="눌러서 최대값 수정">${r.value}°</button></td>
+      <td class="num">${r.aaosMin} ~ ${r.aaosMax}°</td>
+      <td class="num ${diffCls}">${diffTxt}</td>
+      <td><span class="status-badge ${badge(r.status, r.deficitPct)}">${r.status}</span></td>
+      <td class="num">${r.deficitPct}%</td>
+      <td class="num">${r.cdcAvg != null ? `${r.cdcAvg}° <span class="item-view">(${r.cdcBand})</span>` : '—'}</td>
+      <td class="num">${r.cdcDiff != null ? `${r.cdcDiff > 0 ? '+' : ''}${r.cdcDiff}°` : '—'}</td>
+      <td class="num">${r.sideDiff != null ? `${r.sideDiff}°` : '—'}</td>
+      <td class="num">${r.prevDiff != null ? `${r.prevDiff > 0 ? '+' : ''}${r.prevDiff}°` : (prev ? '—' : '첫 평가')}</td>
+    </tr>`;
+  }).join('');
+
+  return `<div class="result-title-row">
+      <div><h2>관절가동범위(ROM) 평가 결과지</h2>
+        <p class="result-sub">${X.dateLabel(assessment.createdAt)} · ${esc(viewsLabel)} · ${rows.length}개 측정값${prev ? ` · 이전 평가 ${X.dateLabel(prev.createdAt)} 대비` : ' · 첫 평가'}</p></div>
+      <span class="chip video-none">🎥 영상 미저장 · 각도 수치만 저장</span>
+    </div>
+    <div class="patient-card">
+      <span>환자 <b>${esc(patient?.name || '-')}</b></span>
+      <span>사번 <b>${esc(patient?.employeeId || '-')}</b></span>
+      <span>생년월일 <b>${esc(patient?.birthDate || '-')}</b>${age != null ? ` (${age}세)` : ''}</span>
+      <span>성별 <b>${SEX_KO[patient?.sex] || '미입력'}</b></span>
+      <span>기록 시각 <b>${X.dateLabel(assessment.createdAt)}</b></span>
+    </div>
+    <div class="summary-chips">
+      <span class="sum-chip">총 ${sum.total}항목</span>
+      <span class="sum-chip good">정상 ${sum.normal}</span>
+      <span class="sum-chip limit">제한 ${sum.limited}</span>
+      <span class="sum-chip increase">증가 ${sum.increased}</span>
+      <span class="sum-chip">최대 좌우 차이 ${sum.maxSideDiff}°</span>
+    </div>
+    <div class="table-wrap">
+      <table class="result-table" id="romResultTable">
+        <thead><tr>
+          <th class="no-print col-check"><input type="checkbox" id="checkAllRemeasure" aria-label="전체 선택"></th>
+          <th>항목</th><th class="num">측정값</th><th class="num">AAOS 정상</th><th class="num">차이</th><th>제한·증가</th><th class="num">부족률</th><th class="num">CDC 참고치</th><th class="num">CDC 대비</th><th class="num">좌우 차이</th><th class="num">이전 대비</th>
+        </tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+    <p class="footnote">· <b>측정값</b> 버튼을 누르면 최대값을 직접 수정할 수 있습니다. 왼쪽 체크박스로 재측정할 항목을 고른 뒤 아래 ‘선택 항목 재측정’을 누르세요.
+      · 차이(−)는 AAOS 정상 상한보다 작음(제한 방향), (+)는 큼(증가)입니다. 부족률(%) = 정상 상한 대비 부족 비율.
+      · <b>상태</b>: 굴곡·외전형은 부족률 20% 초과 시 ‘제한’, 정상 상한 초과 시 ‘증가’, 그 외 ‘정상’. 신전 항목은 신전 부족 5° 초과 시 ‘제한’, 정상 허용 과신전을 넘으면 ‘증가’.</p>
+    ${painCardHtml(assessment)}
+    <div class="disclaimer"><b>면책:</b> 본 결과지는 카메라 자세 추정 기반의 <b>객관적 측정 수치 기록</b>이며, 의학적 진단이나 치료 권고가 아닙니다. 표준 고니오미터 측정 오차는 약 ±5°로 알려져 있고 카메라 자세 추정 오차가 더해질 수 있으므로 임상 판단의 보조 자료로만 사용해 주세요.</div>
+    <p class="source-note">출처: ${AAOS_CITATION} · ${CDC_CITATION}. CDC 값은 수동 관절가동범위의 연령·성별 평균(근사 참고치, 70세 이상은 45–69 값 사용)이며 신전 항목은 절대값으로 비교합니다. 이전 대비·좌우 차이는 같은 측정 조건끼리 비교합니다.</p>`;
+}
+
+function balanceStatusClass(st) {
+  if (st === '정상' || st === '유지' || st === '참고 이내') return 'status-normal';
+  if (st === '경계' || st === '참고 초과') return 'status-warn';
+  if (st === '심각' || st === '참고 크게 초과') return 'status-limit';
+  return 'status-normal';
+}
+
+function balanceCompareSvg(b) {
+  const rows = [
+    { label: '밸런스 위험지수', r: b.right.index, l: b.left.index, max: 100, fmt: (v) => `${v}점` },
+    { label: '좌우(ML) 흔들림', r: b.right.mlRange, l: b.left.mlRange, max: b.refs.mlRange * 2, fmt: (v) => `${v.toFixed(1)}mm` },
+    { label: '전후(AP) 흔들림', r: b.right.apRange, l: b.left.apRange, max: b.refs.apRange * 2, fmt: (v) => `${v.toFixed(1)}mm` },
+    { label: '평균 흔들림 속도', r: b.right.meanVelocity, l: b.left.meanVelocity, max: b.refs.meanVelocity * 2, fmt: (v) => `${v.toFixed(1)}mm/s` },
+    { label: '유지 시간', r: b.right.duration, l: b.left.duration, max: 10, fmt: (v) => `${v.toFixed(1)}초` },
+  ];
+  const W = 860; const rowH = 54; const top = 34; const barX = 190; const barW = 430;
+  let out = `<svg class="balance-chart" viewBox="0 0 ${W} ${top + rows.length * rowH + 8}" role="img" aria-label="좌우 균형 비교 그래프">`;
+  out += `<g font-size="13" font-weight="700"><rect x="560" y="6" width="12" height="12" rx="3" fill="#d97706"/><text x="578" y="17" fill="#132026">오른발</text><rect x="650" y="6" width="12" height="12" rx="3" fill="#0e7490"/><text x="668" y="17" fill="#132026">왼발</text></g>`;
+  rows.forEach((row, i) => {
+    const y = top + i * rowH;
+    const wr = Math.max(2, Math.min(1, row.r / row.max) * barW);
+    const wl = Math.max(2, Math.min(1, row.l / row.max) * barW);
+    out += `<text x="10" y="${y + 26}" font-size="14" font-weight="600" fill="#132026">${row.label}</text>`;
+    out += `<rect x="${barX}" y="${y + 8}" width="${wr.toFixed(1)}" height="16" rx="5" fill="#d97706"/><text x="${barX + wr + 8}" y="${y + 21}" font-size="12.5" font-weight="700" fill="#132026">오른발 ${row.fmt(row.r)}</text>`;
+    out += `<rect x="${barX}" y="${y + 28}" width="${wl.toFixed(1)}" height="16" rx="5" fill="#0e7490"/><text x="${barX + wl + 8}" y="${y + 41}" font-size="12.5" font-weight="700" fill="#132026">왼발 ${row.fmt(row.l)}</text>`;
+  });
+  out += '</svg>';
+  return out;
+}
+
+function balanceResultHtml(R) {
+  const { assessment, patient, prev } = R;
+  const b = R.balance;
+  const tierCls = b.tierKey === 'maintain' ? 'tier-maintain' : b.tierKey === 'caution' ? 'tier-caution' : 'tier-severe';
+  const cards = [['오른발', b.right], ['왼발', b.left]].map(([ko, f]) => `<div class="foot-card">
+      <h3>${ko} 외발서기</h3>
+      <div class="fc-index">${f.index}<span style="font-size:15px;color:#566670;font-weight:700"> / 100</span></div>
+      <span class="ic-tier ${f.tierKey === 'maintain' ? 'tier-maintain' : f.tierKey === 'caution' ? 'tier-caution' : 'tier-severe'}">${f.tier} 단계</span>
+      <div class="fc-stats">유지 시간 <b>${f.duration.toFixed(1)}초</b> (${f.completionPct}%)<br>
+        무게중심 좌우(ML) 범위 <b>${f.mlRange.toFixed(1)} mm</b> · 전후(AP) 범위 <b>${f.apRange.toFixed(1)} mm</b><br>
+        평균 흔들림 속도 <b>${f.meanVelocity.toFixed(1)} mm/s</b> · 경로 ${f.pathLength.toFixed(0)} mm · 스웨이 면적 ${f.swayArea.toFixed(0)} mm²</div>
+    </div>`).join('');
+  const detailRows = b.detailRows.map((d) => `<tr>
+      <td>${esc(d.name)} <span class="item-view">(${d.unit})</span></td>
+      <td class="num"><b>${fmtNum(d.right, d.decimals)}</b></td><td class="num"><b>${fmtNum(d.left, d.decimals)}</b></td>
+      <td class="num">${esc(d.ref)}</td>
+      <td><span class="status-badge ${balanceStatusClass(d.rightStatus)}">${d.rightStatus}</span></td>
+      <td><span class="status-badge ${balanceStatusClass(d.leftStatus)}">${d.leftStatus}</span></td>
+    </tr>`).join('');
+  const top3 = (b.top3 || []).map((t) => `<div class="top3-item rank-${t.rank}">
+      <span class="t3-rank">${t.rank}</span>
+      <div><div class="t3-label">${esc(t.label)}</div><div class="t3-detail">${esc(t.valueText)} — ${esc(t.detail)}</div></div>
+      <span class="t3-score">위험도 ${t.score}</span>
+    </div>`).join('');
+  const traj = assessment.balance?.trajectories || {};
+  const age = ageFromBirth(patient?.birthDate);
+  return `<div class="result-title-row">
+      <div><h2>균형능력평가 결과지</h2>
+        <p class="result-sub">${X.dateLabel(assessment.createdAt)} · 오른발·왼발 외발서기 각 10초 · 무게중심(CoM) 앞뒤/좌우 움직임(mm)${prev ? ` · 이전 평가 ${X.dateLabel(prev.createdAt)}` : ''}</p></div>
+      <span class="chip video-none">🎥 영상 미저장 · 균형 수치만 저장</span>
+    </div>
+    <div class="patient-card">
+      <span>환자 <b>${esc(patient?.name || '-')}</b></span>
+      <span>사번 <b>${esc(patient?.employeeId || '-')}</b></span>
+      <span>생년월일 <b>${esc(patient?.birthDate || '-')}</b>${age != null ? ` (${age}세)` : ''}</span>
+      <span>성별 <b>${SEX_KO[patient?.sex] || '미입력'}</b></span>
+      <span>기록 시각 <b>${X.dateLabel(assessment.createdAt)}</b></span>
+    </div>
+
+    <div class="balance-hero">
+      <div class="index-card">
+        <div class="ic-label">종합 밸런스 위험지수 (높은 발 기준)</div>
+        <div class="ic-score" id="overallRiskScore">${b.overallIndex}<small>/ 100</small></div>
+        <span class="ic-tier ${tierCls}" id="overallRiskTier">${b.tier} 단계</span>
+        <div class="ic-note">유지 &lt; ${b.tiers.maintain} · 경계 ${b.tiers.maintain}–${b.tiers.caution - 1} · 심각 ≥ ${b.tiers.caution}<br>유지 시간 부족(35%) + 좌우(ML) 흔들림(25%) + 전후(AP) 흔들림(20%) + 평균 흔들림 속도(20%)</div>
+      </div>
+      <div class="feet-cards">${cards}</div>
+    </div>
+
+    <section class="result-panel">
+      <h3>좌우 균형 비교 그래프</h3>
+      <div class="balance-chart-wrap" id="balanceChart">${balanceCompareSvg(b)}</div>
+    </section>
+
+    <section class="result-panel">
+      <h3>무게중심(CoM) 흔들림 궤적 — 좌우(ML) × 전후(AP), mm</h3>
+      <div class="traj-grid">
+        <div class="traj-box"><h4>오른발 궤적</h4><canvas id="trajRightChart" width="640" height="300"></canvas></div>
+        <div class="traj-box"><h4>왼발 궤적</h4><canvas id="trajLeftChart" width="640" height="300"></canvas></div>
+      </div>
+    </section>
+
+    <section class="result-panel">
+      <h3>위험순위 TOP 3</h3>
+      <div class="top3-list">${top3}</div>
+    </section>
+
+    <section class="result-panel">
+      <h3>항목별 상세</h3>
+      <div class="table-wrap">
+        <table class="result-table" id="balanceDetailTable" style="min-width:760px">
+          <thead><tr><th>지표</th><th class="num">오른발</th><th class="num">왼발</th><th class="num">참고 기준</th><th>오른발 판정</th><th>왼발 판정</th></tr></thead>
+          <tbody>${detailRows}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="result-panel">
+      <h3>결과 해석 (수치 서술)</h3>
+      <ul class="interp-list" id="balanceInterpretation">${(b.interpretation || []).map((t) => `<li>${esc(t)}</li>`).join('')}</ul>
+    </section>
+
+    <section class="result-panel">
+      <h3>영향을 주는 요인</h3>
+      <div class="factor-grid">${(b.factors || []).map((f) => `<div class="factor-item"><b>${esc(f.name)}</b>${esc(f.desc)}</div>`).join('')}</div>
+    </section>
+
+    ${painCardHtml(assessment)}
+    <div class="disclaimer" id="balanceDisclaimer"><b>면책:</b> ${esc(b.disclaimer)}</div>
+    <p class="source-note">참고 기준(mm·mm/s 등)은 일반 성인 문헌의 대략적 범위를 바탕으로 한 앱 내부 참고값이며, 무게중심은 인체 분절 질량 가중 근사 CoM(미디어파이프 3D 월드 랜드마크, m→mm)으로 계산했습니다. 카메라 자세 추정 오차가 포함될 수 있습니다.</p>
+    <input type="hidden" id="trajData" value="">`;
+}
+
+function drawTrajectoryChart(canvas, traj, color, label) {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width; const H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#fbfdfe'; ctx.fillRect(0, 0, W, H);
+  let maxAbs = 5;
+  for (const s of traj || []) maxAbs = Math.max(maxAbs, Math.abs(s[1]), Math.abs(s[2]));
+  maxAbs *= 1.18;
+  const cx = W / 2; const cy = H / 2; const scale = (Math.min(W, H - 20) / 2 - 24) / maxAbs;
+  // 축
+  ctx.strokeStyle = '#e1e9ec'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(20, cy); ctx.lineTo(W - 20, cy); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx, 14); ctx.lineTo(cx, H - 14); ctx.stroke();
+  ctx.fillStyle = '#6b7b84'; ctx.font = '600 13px "Noto Sans KR", sans-serif';
+  ctx.fillText('좌우(ML) →', W - 92, cy - 8);
+  ctx.fillText('전후(AP) ↑', cx + 8, 26);
+  ctx.fillText(`±${maxAbs.toFixed(0)} mm`, W - 84, cy + 20);
+  if (!traj || !traj.length) { ctx.fillText('궤적 데이터 없음', cx - 40, cy + 44); return; }
+  ctx.strokeStyle = color; ctx.lineWidth = 2.5; ctx.lineJoin = 'round';
+  ctx.beginPath();
+  traj.forEach((s, i) => {
+    const px = cx + s[1] * scale; const py = cy - s[2] * scale;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+  const last = traj[traj.length - 1];
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(cx + last[1] * scale, cy - last[2] * scale, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#132026'; ctx.font = '700 14px "Noto Sans KR", sans-serif';
+  ctx.fillText(label || '', 14, 22);
+}
+
+function drawBalanceCharts(R) {
+  const traj = R.assessment.balance?.trajectories || {};
+  drawTrajectoryChart($('#trajRightChart'), traj.right || [], '#d97706', '오른발');
+  drawTrajectoryChart($('#trajLeftChart'), traj.left || [], '#0e7490', '왼발');
+}
+
+function renderResultScreen() {
+  const R = app.result;
+  if (!R) return;
+  const { assessment, patient } = R;
+  const sheet = $('#resultSheet');
+  if (assessment.type === 'rom') {
+    R.rows = buildRomRows(assessment, patient, R.prev);
+    $('#resultHeadTitle').textContent = '관절가동범위 평가 결과지';
+    sheet.innerHTML = romResultHtml(R);
+    $('#btnRemeasure').classList.remove('hidden');
+  } else {
+    R.balance = rebuildBalanceFromAssessment(assessment) || R.balance;
+    $('#resultHeadTitle').textContent = '균형능력평가 결과지';
+    sheet.innerHTML = balanceResultHtml(R);
+    drawBalanceCharts(R);
+    $('#btnRemeasure').classList.add('hidden');
+  }
+  document.body.dataset.resultType = assessment.type;
+  bindResultEvents();
+  updateRemeasureButton();
+  window.scrollTo({ top: 0 });
+}
+
+function updateRemeasureButton() {
+  const R = app.result;
+  const n = R?.selectedForRemeasure?.size || 0;
+  const btn = $('#btnRemeasure');
+  if (!btn) return;
+  btn.disabled = n === 0;
+  btn.textContent = n ? `선택 항목 재측정 (${n})` : '선택 항목 재측정';
+}
+
+function bindResultEvents() {
+  const R = app.result;
+  if (!R) return;
+  $$('#resultSheet [data-edit-row]').forEach((btn) => btn.addEventListener('click', () => openEditModal(btn.dataset.editRow)));
+  $$('#resultSheet .remeasure-check').forEach((cb) => cb.addEventListener('change', () => {
+    const id = cb.dataset.rowId;
+    if (cb.checked) R.selectedForRemeasure.add(id); else R.selectedForRemeasure.delete(id);
+    cb.closest('tr')?.classList.toggle('selected-row', cb.checked);
+    updateRemeasureButton();
+  }));
+  const checkAll = $('#checkAllRemeasure');
+  if (checkAll) checkAll.addEventListener('change', () => {
+    $$('#resultSheet .remeasure-check').forEach((cb) => {
+      cb.checked = checkAll.checked;
+      const id = cb.dataset.rowId;
+      if (checkAll.checked) R.selectedForRemeasure.add(id); else R.selectedForRemeasure.delete(id);
+      cb.closest('tr')?.classList.toggle('selected-row', cb.checked);
+    });
+    updateRemeasureButton();
+  });
+  $$('#painCard input[name=painPresent]').forEach((r) => r.addEventListener('change', () => {
+    const on = document.querySelector('#painCard input[name=painPresent]:checked')?.value === 'yes';
+    $('#painFields')?.classList.toggle('hidden', !on);
+    savePain();
+  }));
+  $('#btnSavePain')?.addEventListener('click', () => savePain());
+}
+
+async function savePain() {
+  const R = app.result;
+  if (!R) return;
+  const a = R.assessment;
+  const checked = document.querySelector('#painCard input[name=painPresent]:checked');
+  const p = { ...(a.pain || emptyPain()) };
+  p.present = checked ? checked.value === 'yes' : null;
+  if (p.present) {
+    p.location = $('#painLocation')?.value || '';
+    const vas = $('#painVas')?.value;
+    p.vas = vas === '' || vas == null ? null : Math.max(0, Math.min(10, Number(vas)));
+    p.memo = $('#painMemo')?.value || '';
+  }
+  a.pain = p;
+  a.updatedAt = nowIso();
+  await app.store.saveAssessment(a, { snapshot: false });
+  const idx = app.assessments.findIndex((x) => x.id === a.id);
+  if (idx >= 0) app.assessments[idx] = a;
+  const el = $('#painSaved');
+  if (el) { el.textContent = '저장됨'; setTimeout(() => { if (el) el.textContent = ''; }, 1800); }
+}
+
+function openEditModal(rowId) {
+  const R = app.result;
+  const row = R.rows?.find((r) => r.rowId === rowId);
+  if (!row) return;
+  const motion = MOTIONS[row.motionId];
+  openModal(`<h3>최대값 수정 — ${esc(row.nameKo)}${row.side ? ` · ${SIDE_KO[row.side]}` : ''}</h3>
+    <div class="modal-body">
+      <p class="muted">측정 최대값을 직접 고칠 수 있습니다. 정상 참고 ${row.aaosMin} ~ ${row.aaosMax}°${motion.track === 'min' ? ' · +: 신전 부족 / −: 과신전' : ''}.</p>
+      <div class="edit-row">
+        <button type="button" class="step-btn" data-step="-5">−5</button>
+        <button type="button" class="step-btn" data-step="-1">−1</button>
+        <input type="number" id="editValueInput" value="${row.value}" step="1" min="-90" max="360">
+        <button type="button" class="step-btn" data-step="1">+1</button>
+        <button type="button" class="step-btn" data-step="5">+5</button>
+        <span class="muted">°</span>
+      </div>
+      <div class="form-error" id="editError"></div>
+    </div>
+    <div class="modal-actions"><button type="button" class="btn ghost" data-modal-close>취소</button>
+    <button type="button" class="btn primary" id="btnEditSave">저장</button></div>`, {
+    onMount(wrap) {
+      wrap.querySelectorAll('.step-btn').forEach((b) => b.addEventListener('click', () => {
+        const inp = wrap.querySelector('#editValueInput');
+        inp.value = String((Number(inp.value) || 0) + Number(b.dataset.step));
+      }));
+      wrap.querySelector('#btnEditSave').addEventListener('click', async () => {
+        const v = Number(wrap.querySelector('#editValueInput').value);
+        if (!Number.isFinite(v) || v < -90 || v > 360) { wrap.querySelector('#editError').textContent = '값을 확인해 주세요 (−90 ~ 360).'; return; }
+        await applyRowEdit(row, Math.round(v * 10) / 10);
+        wrap.remove();
+      });
+      wrap.querySelector('#editValueInput').focus?.();
+    },
+  });
+}
+
+async function applyRowEdit(row, newValue) {
+  const R = app.result;
+  const a = R.assessment;
+  const item = a.items.find((it) => it.motionId === row.motionId && (it.side || null) === row.side);
+  if (!item) return;
+  const from = item.value;
+  item.value = newValue;
+  item.editedAt = nowIso();
+  a.editHistory = [...(a.editHistory || []), { at: nowIso(), type: 'edit', rowId: row.rowId, from, to: newValue }];
+  a.updatedAt = nowIso();
+  await app.store.saveAssessment(a, { snapshot: false });
+  const idx = app.assessments.findIndex((x) => x.id === a.id);
+  if (idx >= 0) app.assessments[idx] = a;
+  toast(`${row.nameKo}${row.side ? ` · ${SIDE_KO[row.side]}` : ''} 값을 ${from}° → ${newValue}° 로 수정했습니다.`, 'ok');
+  renderResultScreen();
+}
+
+async function startRemeasure() {
+  const R = app.result;
+  if (!R || R.assessment.type !== 'rom') return;
+  const ids = [...R.selectedForRemeasure];
+  if (!ids.length) { toast('재측정할 항목을 체크해 주세요.', 'warn'); return; }
+  const rowsSel = R.rows.filter((r) => ids.includes(r.rowId));
+  const viewsNeeded = [...new Set(rowsSel.map((r) => r.view))].sort((x) => (x === 'front' ? -1 : 1));
+  const tasks = [];
+  for (const view of viewsNeeded) {
+    tasks.push({
+      id: `ready_${view}`, kind: 'calibrate', view, title: '준비 자세',
+      guide: VIEWS[view].ready.guide, detail: '재측정 기준 자세를 다시 등록합니다. 같은 자세로 서 주세요.', targets: [],
+    });
+    for (const r of rowsSel.filter((x) => x.view === view)) {
+      const m = MOTIONS[r.motionId];
+      tasks.push({
+        id: `${r.motionId}_${r.side || 'F'}`, kind: 'measure', view, title: m.nameKo, side: r.side,
+        subtitle: `${VIEWS[view].nameKo} · ${m.nameEn}`, targets: [{ motionId: r.motionId, side: r.side }],
+      });
+    }
+  }
+  app.session = {
+    type: 'rom', mode: 'remeasure', patientId: R.assessment.patientId, views: viewsNeeded,
+    tasks, taskIndex: 0, targetIndex: 0, results: [], baselines: {}, phase: 'idle', phaseStart: 0,
+    startedAt: nowIso(), currentValue: null, calibFrames: [], startValue: null, extreme: null, lastImprove: 0, trackingStartAt: 0,
+  };
+  app.audio.unlock();
+  await enterAssessScreenAndStart();
+}
+
+/* ── 결과지 내보내기 ── */
+function toggleExportMenu(show) {
+  const m = $('#exportMenu');
+  if (!m) return;
+  m.classList.toggle('hidden', show === undefined ? !m.classList.contains('hidden') : !show);
+}
+
+async function exportResultPdf() {
+  const R = app.result;
+  if (!R) return;
+  toggleExportMenu(false);
+  app.lastExport = { type: 'pdf', at: Date.now(), author: 'window.print' };
+  toast('인쇄 창이 열립니다 — 대상에서 ‘PDF로 저장’을 선택하세요. 저장 위치·파일명은 인쇄 창에서 지정합니다.', '', 3600);
+  try { window.print(); } catch (e) { console.warn('[export] print 실패', e); }
+}
+
+async function exportResultPng() {
+  const R = app.result;
+  if (!R) return;
+  toggleExportMenu(false);
+  const { assessment, patient } = R;
+  let canvas; let fn;
+  if (assessment.type === 'rom') {
+    R.rows = buildRomRows(assessment, patient, R.prev);
+    canvas = X.renderRomPngCanvas({ assessment, patient, rows: R.rows });
+    fn = `ROM_결과지_${X.safeName(patient?.name)}_${X.stamp(new Date(assessment.createdAt || Date.now()))}.png`;
+  } else {
+    const b = R.balance || rebuildBalanceFromAssessment(assessment);
+    const bal = { ...b, trajectories: assessment.balance?.trajectories || {}, duration: assessment.balance?.duration || {} };
+    canvas = X.renderBalancePngCanvas({ assessment, patient, balance: bal });
+    fn = `균형_결과지_${X.safeName(patient?.name)}_${X.stamp(new Date(assessment.createdAt || Date.now()))}.png`;
+  }
+  const blob = await X.canvasToPngBlob(canvas);
+  X.downloadBlob(fn, blob);
+  app.lastExport = { type: 'png', filename: fn, at: Date.now(), bytes: blob.size, w: canvas.width, h: canvas.height };
+  showExportDone('이미지 저장 (PNG)', fn, blob.size);
+}
+
+async function exportResultCsv() {
+  const R = app.result;
+  if (!R) return;
+  const { assessment, patient } = R;
+  let rows; let fn;
+  if (assessment.type === 'rom') {
+    R.rows = buildRomRows(assessment, patient, R.prev);
+    rows = X.romCsvRows(assessment, patient, R.rows);
+    fn = X.csvFilename(assessment, patient);
+  } else {
+    rows = X.balanceCsvRows(assessment, patient);
+    fn = X.csvFilename(assessment, patient);
+  }
+  const csv = X.toCsv(rows);
+  X.downloadText(fn, csv, 'text/csv;charset=utf-8');
+  const bytes = new Blob([csv]).size;
+  app.lastExport = { type: 'csv', filename: fn, at: Date.now(), bytes, bom: csv.charCodeAt(0) === 0xFEFF, rows: rows.length };
+  showExportDone('CSV 저장 (Google Sheets용 · UTF-8 BOM)', fn, bytes);
+}
+
+async function exportResultLink() {
+  const R = app.result;
+  if (!R) return;
+  toggleExportMenu(false);
+  const summary = buildShareSummary(R.assessment, R.patient);
+  const link = X.buildShareLink(summary);
+  app.lastShareLink = link;
+  app.lastExport = { type: 'link', at: Date.now() };
+  const ok = await X.copyText(link);
+  openModal(`<h3>공유 링크 ${ok ? '복사 완료' : '생성 완료'}</h3>
+    <div class="modal-body">
+      <p class="muted small">이 링크에는 영상이 포함되지 않으며 <b>수치 요약만</b> 주소에 담깁니다. 서버에 업로드되지 않습니다.</p>
+      <input class="share-link-input" id="shareLinkInput" readonly value="${esc(link)}">
+      <div class="form-error">${ok ? '클립보드에 복사되었습니다.' : '클립보드 복사가 차단되었습니다. 아래 입력창의 링크를 직접 복사해 주세요.'}</div>
+    </div>
+    <div class="modal-actions"><button type="button" class="btn ghost" data-modal-close>닫기</button>
+    <button type="button" class="btn primary" id="btnCopyLinkAgain">다시 복사</button></div>`, {
+    wide: true,
+    onMount(wrap) {
+      wrap.querySelector('#btnCopyLinkAgain').addEventListener('click', async () => {
+        const ok2 = await X.copyText(link);
+        toast(ok2 ? '링크를 다시 복사했습니다.' : '복사가 차단되었습니다. 입력창을 길게 눌러 복사해 주세요.', ok2 ? 'ok' : 'warn');
+      });
+    },
+  });
+}
+
+/* ════════════════════════ 공유 링크 보기 ════════════════════════ */
+
+function showShareView(summary) {
+  const isRom = summary.type === 'rom';
+  let body = '';
+  if (isRom) {
+    body = `<div class="share-view">
+      <div class="share-head"><span class="chip">관절가동범위(ROM)</span><span class="muted small">${X.dateLabel(summary.at)}</span></div>
+      <div class="patient-card"><span>환자 <b>${esc(summary.name || '-')}</b></span><span>사번 <b>${esc(summary.employeeId || '-')}</b></span></div>
+      <table class="share-table"><thead><tr><th>항목</th><th>좌우</th><th class="num">측정값</th><th class="num">AAOS 정상</th><th>상태</th><th class="num">부족률</th></tr></thead><tbody>
+        ${(summary.rows || []).map((r) => `<tr><td>${esc(r.m)}</td><td>${r.s ? SIDE_KO[r.s] : '—'}</td><td class="num"><b>${r.val}°</b></td><td class="num">0 ~ ${r.max}°</td><td>${esc(r.st)}</td><td class="num">${r.pct}%</td></tr>`).join('')}
+      </tbody></table></div>`;
+  } else if (summary.balance) {
+    const b = summary.balance;
+    body = `<div class="share-view">
+      <div class="share-head"><span class="chip">균형능력평가</span><span class="muted small">${X.dateLabel(summary.at)}</span></div>
+      <div class="patient-card"><span>환자 <b>${esc(summary.name || '-')}</b></span><span>사번 <b>${esc(summary.employeeId || '-')}</b></span></div>
+      <div class="info-box">종합 밸런스 위험지수 <b>${b.idx} / 100 · ${esc(b.tier)} 단계</b><br>오른발 ${b.r.index}점 (${esc(b.r.tier)}) · 왼발 ${b.l.index}점 (${esc(b.l.tier)})</div>
+      <h3 style="margin-top:12px">위험순위 TOP 3</h3>
+      <ol>${(b.top3 || []).map((t) => `<li><b>${esc(t.label)}</b> — ${esc(t.valueText)} (위험도 ${t.score})</li>`).join('')}</ol></div>`;
+  }
+  openModal(`<h3>공유된 평가 요약</h3>
+    <div class="modal-body">${body}
+      <p class="muted small" style="margin-top:10px">이 링크는 서버 없이 주소에 담긴 수치 요약만 표시하며 영상은 포함되지 않습니다.</p></div>
+    <div class="modal-actions"><button type="button" class="btn primary" id="btnShareClose">닫기</button></div>`, {
+    wide: true,
+    onMount(wrap) {
+      wrap.querySelector('#btnShareClose').addEventListener('click', () => {
+        wrap.remove();
+        try { history.replaceState(null, '', location.pathname + location.search); } catch { /* noop */ }
+      });
+    },
+  });
+  app.shareSummary = summary;
+}
+
+function checkShareHash() {
+  const h = location.hash || '';
+  if (!h.startsWith('#share=')) return false;
+  const summary = X.decodeShare(h.slice('#share='.length));
+  if (!summary) { toast('공유 링크를 해석할 수 없습니다.', 'err'); return false; }
+  showShareView(summary);
+  return true;
+}
+
+/* ════════════════════════ 전역 이벤트 · 시작 ════════════════════════ */
+
+function bindGlobalEvents() {
+  $('#btnModeRom').addEventListener('click', () => { app.audio.unlock(); startSetup('rom'); });
+  $('#btnModeBalance').addEventListener('click', () => { app.audio.unlock(); startSetup('balance'); });
+  $('#patientSearch').addEventListener('input', () => renderPatientPanel());
+  $('#btnNewPatient').addEventListener('click', () => openPatientModal(null));
+  $('#btnNavHome').addEventListener('click', () => {
+    if (app.session) { abortAssessment(); return; }
+    renderHome();
+  });
+  $('#btnOpenBackup').addEventListener('click', () => {
+    if (app.screen !== 'home') renderHome();
+    $('#dataPanel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  $('#btnOpenSettings').addEventListener('click', openSettingsModal);
+  $('#btnSetupBack').addEventListener('click', () => { renderHome(); });
+  $('#setupSimToggle').addEventListener('change', async (e) => { await setSetting('simulation', e.target.checked); });
+  $('#setupDemoSpeed').addEventListener('change', async (e) => { await setSetting('demoSpeed', Number(e.target.value) || 1); });
+  $('#btnSetupStart').addEventListener('click', startAssessment);
+
+  // 뷰어
+  $('#btnStartMotion').addEventListener('click', () => { app.audio.unlock(); startCurrentTask(); });
+  $('#btnViewerSize').addEventListener('click', () => setViewerMini(!$('#viewer').classList.contains('mini')));
+  $('#btnViewerSettings').addEventListener('click', async () => {
+    const panel = $('#settingsOverlay');
+    const willOpen = panel.classList.contains('hidden');
+    if (willOpen) {
+      try { app.cameraList = await listVideoInputs(); } catch { app.cameraList = []; }
+      $('#viewerSettingsBody').innerHTML = settingsHtml('vs_');
+    }
+    panel.classList.toggle('hidden', !willOpen);
+  });
+  $('#btnCloseViewerSettings').addEventListener('click', () => $('#settingsOverlay').classList.add('hidden'));
+  $('#btnAbortAssess').addEventListener('click', () => abortAssessment());
+
+  // 결과지
+  $('#btnResultBack').addEventListener('click', () => { renderHome(); });
+  $('#btnResultCsv').addEventListener('click', exportResultCsv);
+  $('#btnRemeasure').addEventListener('click', startRemeasure);
+  $('#btnExportPdf').addEventListener('click', exportResultPdf);
+  $('#btnExportMenu').addEventListener('click', (e) => { e.stopPropagation(); toggleExportMenu(); });
+  $('#btnExportPng').addEventListener('click', exportResultPng);
+  $('#btnExportLink').addEventListener('click', exportResultLink);
+  document.addEventListener('click', (e) => { if (!e.target.closest('#exportSplit')) toggleExportMenu(false); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { toggleExportMenu(false); $('#settingsOverlay').classList.add('hidden'); }
+  });
+  window.addEventListener('hashchange', () => { if (location.hash.startsWith('#share=')) checkShareHash(); });
+}
+
+async function boot() {
+  try {
+    app.store = await new Store().init();
+    app.settings = await app.store.getSettings();
+    app.audio = new AudioFx();
+    app.audio.setVoice(!!app.settings.voice);
+    app.audio.attachFlash(document.getElementById('flash'));
+    await reloadData();
+    renderHeader();
+    renderHome();
+    bindGlobalEvents();
+    bindSettings($('#viewerSettingsBody'));
+    checkShareHash();
+  } catch (e) {
+    console.error('[boot] 초기화 실패', e);
+    const root = document.getElementById('toastRoot');
+    if (root) root.innerHTML = `<div class="toast err">초기화 오류: ${esc(e?.message || e)}</div>`;
+  }
+  app.ready = true;
+  window.dispatchEvent(new CustomEvent('pma-ready'));
+}
+
+// 테스트·디버깅용 공개 API
+Object.assign(app, {
+  // 상태·기능
+  renderHome, startSetup, startAssessment, openResult, renderResultScreen, openEditModal, applyRowEdit,
+  startRemeasure, savePain, abortAssessment, exportResultPdf, exportResultPng, exportResultCsv, exportResultLink,
+  showExportDone, openSettingsModal, settingsHtml, setViewerMini, checkShareHash, showShareView,
+  startCurrentTask, beginTask, finishSession, handlePoseFrame, drawViewer, buildSimFrame,
+  // 계산·검증 유틸
+  computeRaw, computeAngle, buildBaselineFromFrames, simulatePose, simulateBalancePose, computeCenterOfMass,
+  buildRomRows, buildBalanceResult, computeFootMetrics, buildShareSummary, computeContainRect,
+  findPreviousAssessment, buildAllCsv, exportAllCsv, handleRestoreFile, loadState: reloadData,
+  constants: { APP_VERSION, APP_TAG, SCHEMA_VERSION, REFERENCE_VERSION, MIGRATIONS, APP_RELEASES },
+});
+
+boot();
+
+// 일부 브라우저(사파리 등)에서 voice 목록 비동기 로딩 대비
+try { if ('speechSynthesis' in window) speechSynthesis.onvoiceschanged = () => { try { app.audio?._pickVoice(); } catch { /* noop */ } }; } catch { /* noop */ }
