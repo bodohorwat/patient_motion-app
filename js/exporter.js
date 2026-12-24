@@ -75,7 +75,7 @@ export function romCsvRows(assessment, patient, rows) {
       assessment.id, dateLabel(assessment.createdAt), patient?.name || '', patient?.employeeId || '',
       patient?.birthDate || '', SEX_KO[patient?.sex || 'unspecified'] || '미입력', '관절가동범위(ROM)',
       VIEWS[r.view]?.nameKo || r.view, r.motionId, r.nameKo, r.nameEn, r.side ? SIDE_KO[r.side] : '—',
-      r.value, r.aaosMin, r.aaosMax, r.diff, r.status, r.deficitPct,
+      r.skipped ? '' : r.value, r.aaosMin, r.aaosMax, r.diff ?? '', r.status, r.deficitPct ?? '',
       r.cdcBand || '', r.cdcAvg ?? '', r.cdcDiff ?? '',
       r.sideDiff ?? '', r.prevDiff ?? '', painLabel(assessment), assessment.pain?.location || '',
       assessment.pain?.vas ?? '', assessment.pain?.memo || '',
@@ -206,6 +206,7 @@ function statusColor(status) {
   if (status === '정상' || status === '유지' || status === '참고 이내') return COLORS.good;
   if (status === '증가') return COLORS.purple;
   if (status === '경계' || status === '참고 초과') return COLORS.warn;
+  if (status === '건너뜀') return COLORS.sub;
   if (status === '심각' || status === '참고 크게 초과') return COLORS.bad;
   return COLORS.bad;
 }
@@ -248,13 +249,13 @@ export function renderRomPngCanvas({ assessment, patient, rows }) {
       x += c.w;
     };
     cell(cols[0], `${r.nameKo}${r.side ? ` · ${SIDE_KO[r.side]}` : ''}`, COLORS.ink, 500);
-    cell(cols[1], `${r.value}°`, COLORS.ink, 700, 'right');
+    cell(cols[1], r.skipped ? '—' : `${r.value}°`, r.skipped ? COLORS.sub : COLORS.ink, 700, 'right');
     cell(cols[2], `${r.aaosMin} ~ ${r.aaosMax}°`, COLORS.sub, 400, 'right');
-    cell(cols[3], `${r.diff > 0 ? '+' : ''}${r.diff}°`, r.diff < 0 ? COLORS.bad : r.diff > 0 ? COLORS.purple : COLORS.sub, 500, 'right');
+    cell(cols[3], r.skipped ? '—' : `${r.diff > 0 ? '+' : ''}${r.diff}°`, r.skipped ? COLORS.sub : r.diff < 0 ? COLORS.bad : r.diff > 0 ? COLORS.purple : COLORS.sub, 500, 'right');
     cell(cols[4], r.status, statusColor(r.status), 700);
-    cell(cols[5], `${r.deficitPct}%`, r.deficitPct >= 20 ? COLORS.bad : COLORS.sub, 500, 'right');
+    cell(cols[5], r.skipped ? '—' : `${r.deficitPct}%`, (r.deficitPct ?? 0) >= 20 ? COLORS.bad : COLORS.sub, 500, 'right');
     cell(cols[6], r.cdcAvg != null ? `${r.cdcAvg}° (${r.cdcBand || ''})` : '—', COLORS.sub, 400, 'right');
-    cell(cols[7], r.prevDiff == null ? '첫 평가' : `${r.prevDiff > 0 ? '+' : ''}${r.prevDiff}°`, COLORS.sub, 400, 'right');
+    cell(cols[7], r.skipped ? '—' : r.prevDiff == null ? '첫 평가' : `${r.prevDiff > 0 ? '+' : ''}${r.prevDiff}°`, COLORS.sub, 400, 'right');
     p.y += rowH;
     p.ctx.strokeStyle = COLORS.line; p.ctx.lineWidth = 1;
     p.ctx.beginPath(); p.ctx.moveTo(p.pad, p.y); p.ctx.lineTo(p.pad + p.contentW, p.y); p.ctx.stroke();

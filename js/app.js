@@ -44,14 +44,20 @@ window.__app = app;
 const viewerState = {
   running: false, rafId: 0, stream: null, landmarker: null, landmarkerModel: null,
   filter: new PoseFilter(), lastVideoTime: -1, fps: 0, lastFrameTick: 0, ms: 0,
-  frame: null, vw: 1280, vh: 720, source: 'sim', modelName: '',
+  frame: null, vw: 1280, vh: 720, camW: 0, camH: 0, source: 'sim', modelName: '',
   lastSimAt: 0, contentRect: null, overlayStats: { lowVisCount: 0, drawn: 0 }, lowVisCount: 0,
+  rotCanvas: null, rotCtx: null, detectInput: 'video', lastDetectAt: 0,
 };
 app.viewer = viewerState;
 
 const HOLD_MS = 1000;
 const AUTO_ADVANCE_MS = 1000;   // 캡처 후 확인 대기(약 1초) 뒤 다음 동작 자동 진행
 const ROM_MEDIAN_WINDOW = 5;    // 단일 프레임 스파이크 완화용 최근 프레임 수
+const AUTO_COOLDOWN_DEFAULT = 1500;  // 자동 진행 시 안정 대기 게이트 최소 쿨다운(ms)
+const GATE_EXTRA_WAIT_MS = 4000;     // 기본 자세 복귀가 확인되지 않으면 이만큼 더 기다린 뒤 시작
+const ROM_HOLD_MEDIAN_N = 5;         // 정지(최대) 구간 최근 3~5프레임 중앙값으로 최종 기록
+const ROM_EXTREME_TOL = 3;           // 극값 주변 정지 프레임으로 인정하는 각도(°)
+const CAMERA_ROTATIONS = [0, 90, 180, 270];
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -191,7 +197,7 @@ function assessmentSummary(a) {
     const rows = buildRomRows(a, patient, null);
     const s = summarizeRom(rows);
     const views = (a.views || []).map((v) => VIEWS[v]?.nameKo || v).join('→');
-    return `${views ? views + ' · ' : ''}총 ${s.total}항목 · 정상 ${s.normal} · 제한 ${s.limited} · 증가 ${s.increased}`;
+    return `${views ? views + ' · ' : ''}총 ${s.total}항목 · 정상 ${s.normal} · 제한 ${s.limited} · 증가 ${s.increased}${s.skipped ? ` · 건너뜀 ${s.skipped}` : ''}`;
   }
   const b = a.balance;
   if (!b) return '결과 없음';
@@ -302,6 +308,142 @@ function renderHistory() {
   }));
 }
 
+/* ── 생년월일: 6/8자리 자동변환 + 년·월·일 롤(발) 선택기 ── */
+const DOB_WHEEL_ITEM_H = 40;
+function dobLabel(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+  if (!m) return '';
+  return `${Number(m[1])}년 ${m[2]}월 ${m[3]}일`;
+}
+function validateDobIso(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return { ok: false, error: '생년월일 형식이 올바르지 않습니다. 예: 790726 또는 1979-07-26' };
+  const y = Number(m[1]); const mo = Number(m[2]); const d = Number(m[3]);
+  const thisYear = new Date().getFullYear();
+  if (y < 1900 || y > thisYear) return { ok: false, error: `생년월일 연도는 1900년 ~ ${thisYear}년 범위여야 합니다.` };
+  const dt = new Date(y, mo - 1, d);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) {
+    return { ok: false, error: '존재하지 않는 날짜입니다. 월·일을 확인해 주세요.' };
+  }
+  if (dt.getTime() > Date.now()) return { ok: false, error: '미래 날짜는 생년월일로 입력할 수 없습니다.' };
+  return { ok: true, iso: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}` };
+}
+/** 6자리(예 790726 → 1979-07-26), 8자리(19790726), YYYY-MM-DD 입력을 받아 검증·변환 */
+function parseDobInput(raw) {
+  const str = String(raw ?? '').trim();
+  if (!str) return { ok: true, iso: '' };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return validateDobIso(str);
+  const digits = str.replace(/\D/g, '');
+  if (digits.length === 8) return validateDobIso(`${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`);
+  if (digits.length === 6) {
+    const yy = Number(digits.slice(0, 2));
+    const nowYY = new Date().getFullYear() % 100;
+    const year = yy <= nowYY ? 2000 + yy : 1900 + yy;
+    return validateDobIso(`${year}-${digits.slice(2, 4)}-${digits.slice(4, 6)}`);
+  }
+  return { ok: false, error: '생년월일은 6자리(예: 790726) 또는 8자리(예: 19790726), 또는 1979-07-26 형식으로 입력해 주세요.' };
+}
+
+/** 년·월·일 롤(휠) 피커 — scroll-snap 드럼 + ▲/▼ 버튼 + 항목 탭 */
+function openDobPicker(initialIso, onConfirm) {
+  const valid = validateDobIso(initialIso);
+  const base = valid.ok && valid.iso ? valid.iso : '1990-01-01';
+  const [by, bm, bd] = base.split('-').map(Number);
+  const thisYear = new Date().getFullYear();
+  const sel = { year: by, month: bm, day: bd };
+  const years = []; for (let y = thisYear; y >= 1900; y--) years.push(y);
+  const months = Array.from({ length: 12 }, (_, i) => i + 1);
+  const daysIn = (y, m) => new Date(y, m, 0).getDate();
+  const wrap = document.createElement('div');
+  wrap.className = 'dob-sheet-backdrop';
+  wrap.id = 'dobPicker';
+  wrap.innerHTML = `<div class="dob-sheet" role="dialog" aria-modal="true" aria-label="생년월일 롤 선택">
+      <div class="dob-sheet-head"><div><h3>생년월일 선택</h3><span class="dob-sheet-sub">년 · 월 · 일을 위아래로 넘기거나 ▲▼로 고르세요</span></div>
+        <button type="button" class="dob-close" id="dobPickerClose" aria-label="닫기">✕</button></div>
+      <div class="dob-wheels">
+        ${[['year', '년'], ['month', '월'], ['day', '일']].map(([unit, ko]) => `
+          <div class="dob-wheel-wrap" data-unit="${unit}">
+            <button type="button" class="dob-step" data-unit="${unit}" data-dir="-1" aria-label="${ko} 이전">▲</button>
+            <div class="dob-wheel" data-unit="${unit}" role="listbox" aria-label="${ko}" tabindex="0"></div>
+            <button type="button" class="dob-step" data-unit="${unit}" data-dir="1" aria-label="${ko} 다음">▼</button>
+            <div class="dob-wheel-band" aria-hidden="true"></div>
+          </div>`).join('')}
+      </div>
+      <div class="dob-preview" id="dobPreview"></div>
+      <div class="modal-actions"><button type="button" class="btn ghost" id="dobPickerCancel">취소</button>
+        <button type="button" class="btn primary" id="dobPickerConfirm">확인</button></div>
+    </div>`;
+  document.getElementById('modalRoot').appendChild(wrap);
+  const wheelEl = (unit) => wrap.querySelector(`.dob-wheel[data-unit="${unit}"]`);
+  const itemsFor = (unit) => (unit === 'year' ? years : unit === 'month' ? months : Array.from({ length: daysIn(sel.year, sel.month) }, (_, i) => i + 1));
+  const fmtVal = (unit, v) => (unit === 'year' ? `${v}년` : `${String(v).padStart(2, '0')}${unit === 'month' ? '월' : '일'}`);
+  const isoNow = () => `${sel.year}-${String(sel.month).padStart(2, '0')}-${String(sel.day).padStart(2, '0')}`;
+  const updatePreview = () => { wrap.querySelector('#dobPreview').textContent = dobLabel(isoNow()); };
+  let suppress = false;
+  const clampDay = () => { const maxD = daysIn(sel.year, sel.month); if (sel.day > maxD) sel.day = maxD; };
+  const render = (scrollUnits = []) => {
+    for (const unit of ['year', 'month', 'day']) {
+      const wheel = wheelEl(unit);
+      const vals = itemsFor(unit);
+      const prevTop = wheel.scrollTop;
+      wheel.innerHTML = vals.map((v) => `<div class="dob-item${v === sel[unit] ? ' sel' : ''}" role="option" data-unit="${unit}" data-value="${v}" aria-selected="${v === sel[unit]}">${fmtVal(unit, v)}</div>`).join('');
+      if (scrollUnits.includes(unit)) {
+        const idx = Math.max(0, vals.indexOf(sel[unit]));
+        suppress = true;
+        wheel.scrollTop = idx * DOB_WHEEL_ITEM_H;
+        setTimeout(() => { suppress = false; }, 140);
+      } else {
+        wheel.scrollTop = prevTop;
+      }
+    }
+    updatePreview();
+  };
+  ['year', 'month', 'day'].forEach((unit) => {
+    const wheel = wheelEl(unit);
+    let timer = 0;
+    wheel.addEventListener('scroll', () => {
+      if (suppress) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const vals = itemsFor(unit);
+        const idx = Math.max(0, Math.min(vals.length - 1, Math.round(wheel.scrollTop / DOB_WHEEL_ITEM_H)));
+        const v = vals[idx];
+        if (v !== sel[unit]) {
+          sel[unit] = v;
+          if (unit !== 'day') clampDay();
+          render(unit !== 'day' ? ['day'] : []);
+        }
+      }, 90);
+    });
+    wheel.addEventListener('click', (e) => {
+      const item = e.target.closest('.dob-item');
+      if (!item) return;
+      sel[unit] = Number(item.dataset.value);
+      if (unit !== 'day') clampDay();
+      render(unit === 'day' ? [unit] : [unit, 'day']);
+    });
+  });
+  wrap.querySelectorAll('.dob-step').forEach((b) => b.addEventListener('click', () => {
+    const unit = b.dataset.unit; const dir = Number(b.dataset.dir);
+    const vals = itemsFor(unit);
+    const i = vals.indexOf(sel[unit]);
+    sel[unit] = vals[Math.max(0, Math.min(vals.length - 1, i + dir))];
+    if (unit !== 'day') clampDay();
+    render(unit === 'day' ? [unit] : [unit, 'day']);
+  }));
+  const close = () => wrap.remove();
+  wrap.querySelector('#dobPickerClose').addEventListener('click', close);
+  wrap.querySelector('#dobPickerCancel').addEventListener('click', close);
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+  wrap.querySelector('#dobPickerConfirm').addEventListener('click', () => {
+    const iso = isoNow();
+    close();
+    onConfirm?.(iso);
+  });
+  render(['year', 'month', 'day']);
+  return wrap;
+}
+
 function openPatientModal(existing = null) {
   const p = existing || {};
   openModal(`<h3>${existing ? '환자 정보 수정' : '새 환자 등록'}</h3>
@@ -310,7 +452,14 @@ function openPatientModal(existing = null) {
       <div class="form-grid">
         <label class="form-field">이름 *<input class="input" id="pfName" type="text" value="${esc(p.name || '')}" placeholder="예: 홍길동" autocomplete="off"></label>
         <label class="form-field">사번 *<input class="input" id="pfEmployeeId" type="text" value="${esc(p.employeeId || '')}" placeholder="예: PT-0231" autocomplete="off"></label>
-        <label class="form-field">생년월일<input class="input" id="pfBirthDate" type="date" value="${esc(p.birthDate || '')}"></label>
+        <label class="form-field full dob-field">생년월일
+          <div class="dob-row">
+            <input class="input" id="pfBirthDate" type="text" inputmode="numeric" value="${esc(p.birthDate || '')}" placeholder="790726 또는 19790726" autocomplete="off" aria-label="생년월일 6자리 또는 8자리 숫자">
+            <button type="button" class="btn small-btn dob-open-btn" id="btnDobPicker">달력/롤 선택</button>
+          </div>
+          <span class="dob-pretty" id="pfDobPretty">${p.birthDate ? dobLabel(p.birthDate) : '6자리 숫자(예: 790726) 입력 시 1979년 07월 26일로 자동 변환'}</span>
+          <span class="form-error" id="pfDobError"></span>
+        </label>
         <label class="form-field">성별
           <select class="input" id="pfSex">
             <option value="M" ${p.sex === 'M' ? 'selected' : ''}>남</option>
@@ -324,18 +473,44 @@ function openPatientModal(existing = null) {
     <div class="modal-actions"><button type="button" class="btn ghost" data-modal-close>취소</button>
     <button type="button" class="btn primary" id="btnSavePatient">저장</button></div>`, {
     onMount(wrap) {
+      const dobInput = wrap.querySelector('#pfBirthDate');
+      const dobPretty = wrap.querySelector('#pfDobPretty');
+      const dobErr = wrap.querySelector('#pfDobError');
+      const showPretty = (iso) => { dobPretty.textContent = iso ? dobLabel(iso) : '6자리 숫자(예: 790726) 입력 시 1979년 07월 26일로 자동 변환'; };
+      const commitDob = () => {
+        const r = parseDobInput(dobInput.value);
+        if (!r.ok) { dobErr.textContent = r.error; return false; }
+        dobErr.textContent = '';
+        if (r.iso) dobInput.value = r.iso;
+        showPretty(r.iso);
+        return true;
+      };
+      dobInput.addEventListener('blur', () => { commitDob(); });
+      dobInput.addEventListener('change', () => { commitDob(); });
+      dobInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commitDob(); } });
+      dobInput.addEventListener('input', () => {
+        const v = dobInput.value.trim();
+        if (/^\d{6}$/.test(v) || /^\d{8}$/.test(v) || /^\d{4}-\d{2}-\d{2}$/.test(v)) commitDob();
+        else if (!v) { dobErr.textContent = ''; showPretty(''); }
+      });
+      wrap.querySelector('#btnDobPicker').addEventListener('click', () => {
+        const cur = parseDobInput(dobInput.value);
+        openDobPicker(cur.ok ? cur.iso : '', (iso) => { dobErr.textContent = ''; dobInput.value = iso; showPretty(iso); });
+      });
       wrap.querySelector('#btnSavePatient').addEventListener('click', async () => {
         const name = wrap.querySelector('#pfName').value.trim();
         const employeeId = wrap.querySelector('#pfEmployeeId').value.trim();
         const err = wrap.querySelector('#pfError');
         if (!name) { err.textContent = '이름을 입력해 주세요.'; return; }
         if (!employeeId) { err.textContent = '사번을 입력해 주세요.'; return; }
+        const dobRes = parseDobInput(dobInput.value);
+        if (!dobRes.ok) { err.textContent = dobRes.error; return; }
         const dup = app.patients.find((x) => x.employeeId === employeeId && x.id !== p.id);
         if (dup) { err.textContent = `같은 사번(${employeeId})의 환자가 이미 있습니다: ${dup.name}`; return; }
         const saved = await app.store.savePatient({
           ...(existing || {}),
           name, employeeId,
-          birthDate: wrap.querySelector('#pfBirthDate').value || '',
+          birthDate: dobRes.iso,
           sex: wrap.querySelector('#pfSex').value,
         });
         wrap.remove();
@@ -441,7 +616,7 @@ function buildAllCsv() {
     if (a.type === 'rom') {
       const prev = findPreviousAssessment(a);
       for (const r of buildRomRows(a, p, prev)) {
-        rows.push([a.id, X.dateLabel(a.createdAt), p.name || '', p.employeeId || '', p.birthDate || '', SEX_KO[p.sex] || '미입력', '관절가동범위(ROM)', VIEWS[r.view]?.nameKo || r.view, r.nameKo, r.side ? SIDE_KO[r.side] : '—', r.value, '°', r.aaosMin, r.aaosMax, r.diff, r.status, r.deficitPct, r.cdcAvg ?? '', r.sideDiff ?? '', r.prevDiff ?? '', painLabel(a), a.pain?.location || '', a.pain?.vas ?? '', a.pain?.memo || '']);
+        rows.push([a.id, X.dateLabel(a.createdAt), p.name || '', p.employeeId || '', p.birthDate || '', SEX_KO[p.sex] || '미입력', '관절가동범위(ROM)', VIEWS[r.view]?.nameKo || r.view, r.nameKo, r.side ? SIDE_KO[r.side] : '—', r.skipped ? '' : r.value, '°', r.aaosMin, r.aaosMax, r.diff ?? '', r.status, r.deficitPct ?? '', r.cdcAvg ?? '', r.sideDiff ?? '', r.prevDiff ?? '', painLabel(a), a.pain?.location || '', a.pain?.vas ?? '', a.pain?.memo || '']);
       }
     } else if (a.type === 'balance' && a.balance) {
       for (const [ko, f] of [['오른발', a.balance.right], ['왼발', a.balance.left]]) {
@@ -518,6 +693,11 @@ function settingsHtml(prefix) {
       <select data-setting="cameraId" id="${prefix}cameraSelect"><option value="">기본 카메라</option>${(app.cameraList || []).map((c) => `<option value="${esc(c.deviceId)}" ${s.cameraId === c.deviceId ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select>
       <div class="focus-note">${esc(app.focusNote || '초점 고정: 카메라 시작 시 자동으로 focusMode: manual 적용을 시도합니다. 미지원 기기는 안내가 표시됩니다.')}</div>
     </div>
+    <div class="set-row"><label class="set-label">카메라 회전 보정</label>
+      <select data-setting="cameraRotation" id="${prefix}cameraRotation">
+        ${CAMERA_ROTATIONS.map((r) => `<option value="${r}" ${Number(s.cameraRotation) === r ? 'selected' : ''}>${r}°${r === 0 ? ' (정방향)' : ''}</option>`).join('')}
+      </select></div>
+    <div class="set-note">세로로(90° 틀어져) 설치된 USB 카메라(예: 모티피지오)는 <b>90° 또는 270°</b>로 회전하면 화면·자세 인식이 함께 보정됩니다. 측정 화면 상단의 <b>↻</b> 버튼으로 90°씩 바꿀 수 있습니다.</div>
     <div class="set-row"><label class="set-label">좌우 반전</label><input type="checkbox" data-setting="mirror" ${s.mirror ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">음성 안내 (한국어 TTS)</label><input type="checkbox" data-setting="voice" ${s.voice ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">시뮬레이션(데모) 모드</label><input type="checkbox" data-setting="simulation" ${s.simulation ? 'checked' : ''}></div>
@@ -541,7 +721,7 @@ function bindSettings(container) {
     const el = e.target.closest('[data-setting]');
     if (!el) return;
     const key = el.dataset.setting;
-    const val = el.type === 'checkbox' ? el.checked : el.value;
+    const val = el.type === 'checkbox' ? el.checked : (key === 'cameraRotation' ? normalizeCameraRotation(el.value) : el.value);
     await setSetting(key, val);
     container.querySelectorAll(`[data-setting="${key}"]`).forEach((x) => {
       if (x === el) return;
@@ -556,6 +736,7 @@ function bindSettings(container) {
     }
     if (key === 'voice') app.audio.setVoice(!!val);
     if (key === 'storageMode') { renderHeader(); if (app.screen === 'home') renderDataPanel(); }
+    if (key === 'cameraRotation') applyCameraRotation(val);
     if ((key === 'model' || key === 'cameraId') && viewerState.running && viewerState.source === 'camera') {
       await restartViewerSource();
     }
@@ -684,7 +865,8 @@ function stopViewerLoop() {
   stopStream(viewerState.stream); viewerState.stream = null;
   const v = $('#video');
   try { v.srcObject = null; } catch { /* noop */ }
-  v.classList.remove('mirror');
+  v.classList.remove('mirror', 'offscreen');
+  $('#videoCanvas')?.classList.add('hidden');
 }
 
 function setHudSim(sim) {
@@ -719,6 +901,83 @@ function showCameraFailure(msg) {
   });
 }
 
+/* ── 카메라 회전 보정 (0°/90°/180°/270°) ── */
+function normalizeCameraRotation(v) {
+  const n = Math.round(Number(v) / 90) * 90;
+  const norm = ((n % 360) + 360) % 360;
+  return CAMERA_ROTATIONS.includes(norm) ? norm : 0;
+}
+function currentCameraRotation() { return normalizeCameraRotation(app.settings.cameraRotation); }
+function cameraDimsForRotation() {
+  const rot = currentCameraRotation();
+  const w = viewerState.camW || viewerState.vw || 1280;
+  const h = viewerState.camH || viewerState.vh || 720;
+  return (rot === 90 || rot === 270) ? { w: h, h: w } : { w, h };
+}
+function syncRotationUI() {
+  const rot = currentCameraRotation();
+  const btn = $('#btnQuickRotate');
+  if (btn) {
+    btn.textContent = `↻ ${rot}°`;
+    btn.classList.toggle('active', rot !== 0);
+    btn.title = `카메라 회전 보정 ${rot}° — 누르면 90°씩 돌립니다`;
+  }
+  $$('[data-setting="cameraRotation"]').forEach((sel) => { if (sel.tagName === 'SELECT') sel.value = String(rot); });
+}
+/** 회전 설정 반영 — 좌표계·표시 크기 갱신 + 스무딩 필터 초기화 */
+function applyCameraRotation(deg) {
+  const rot = normalizeCameraRotation(deg);
+  const d = cameraDimsForRotation();
+  viewerState.vw = d.w; viewerState.vh = d.h;
+  viewerState.filter.reset();
+  viewerState.lastVideoTime = -1;
+  syncRotationUI();
+  return rot;
+}
+async function setCameraRotation(deg, { silent = false } = {}) {
+  const rot = normalizeCameraRotation(deg);
+  // 연속 클릭 시에도 바로 다음 각도가 계산되도록 메모리 상태를 먼저 갱신한 뒤 저장한다
+  app.settings = { ...app.settings, cameraRotation: rot };
+  applyCameraRotation(rot);
+  app.settings = await app.store.setSetting('cameraRotation', rot);
+  if (!silent) toast(`카메라 회전 보정 ${rot}°`, '', 1400);
+  return rot;
+}
+async function cycleCameraRotation() {
+  const next = (currentCameraRotation() + 90) % 360;
+  return setCameraRotation(next);
+}
+
+/** 회전된 프레임을 오프스크린 캔버스에 그려 MediaPipe detectForVideo 입력으로 돌려준다 (90°/270°는 가로·세로 교환) */
+function drawRotatedSourceFrame(video) {
+  const rot = currentCameraRotation();
+  const sw = video.videoWidth || viewerState.camW || 1280;
+  const sh = video.videoHeight || viewerState.camH || 720;
+  const swap = rot === 90 || rot === 270;
+  const dw = swap ? sh : sw;
+  const dh = swap ? sw : sh;
+  if (!viewerState.rotCanvas) {
+    viewerState.rotCanvas = document.createElement('canvas');
+    viewerState.rotCanvas.id = 'rotateCanvas';
+    viewerState.rotCanvas.className = 'offscreen-rotate';
+    viewerState.rotCanvas.setAttribute('aria-hidden', 'true');
+    viewerState.rotCtx = viewerState.rotCanvas.getContext('2d');
+  }
+  const c = viewerState.rotCanvas;
+  if (c.width !== dw || c.height !== dh) { c.width = dw; c.height = dh; }
+  const ctx = viewerState.rotCtx;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, dw, dh);
+  if (rot === 90) { ctx.translate(dw, 0); ctx.rotate(Math.PI / 2); }
+  else if (rot === 180) { ctx.translate(dw, dh); ctx.rotate(Math.PI); }
+  else if (rot === 270) { ctx.translate(0, dh); ctx.rotate(-Math.PI / 2); }
+  if (ctx.imageSmoothingEnabled) ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(video, 0, 0, sw, sh);
+  ctx.restore();
+  return c;
+}
+
 async function startViewerSource(token) {
   stopViewerLoop();
   const sim = !!app.settings.simulation;
@@ -728,6 +987,8 @@ async function startViewerSource(token) {
   viewerState.fps = 0; viewerState.ms = 0; viewerState.lastVideoTime = -1; viewerState.lastFrameTick = 0; viewerState.lastSimAt = 0;
   viewerState.lowVisCount = 0;
   viewerState.detected = false;
+  viewerState.detectInput = 'video';
+  syncRotationUI();
   const model = MODEL_INFO[app.settings.model] || MODEL_INFO.heavy;
   setHudSim(sim);
 
@@ -758,7 +1019,9 @@ async function startViewerSource(token) {
     if (app.sessionToken !== token || !app.session) { stopStream(res.stream); return; }
     if (!res.ok) { showCameraFailure(res.focusDetail || '카메라를 시작할 수 없습니다.'); return; }
     viewerState.stream = res.stream;
-    viewerState.vw = res.width || 1280; viewerState.vh = res.height || 720;
+    viewerState.camW = res.width || 1280; viewerState.camH = res.height || 720;
+    const dims = cameraDimsForRotation();
+    viewerState.vw = dims.w; viewerState.vh = dims.h;
     viewerState.modelName = model.name;
     $('#hudModel').textContent = model.name;
     const badge = $('#hudFocusBadge');
@@ -813,7 +1076,15 @@ function viewerLoop(now) {
       viewerState.lastVideoTime = v.currentTime;
       const t0 = performance.now();
       let res = null;
-      try { res = viewerState.landmarker.detectForVideo(v, now); } catch (e) { if (!viewerState._detectWarned) { viewerState._detectWarned = true; console.warn('[viewer] detectForVideo 오류', e); } }
+      const rot = currentCameraRotation();
+      let detectEl = v;
+      if (rot !== 0) {
+        try { detectEl = drawRotatedSourceFrame(v); viewerState.detectInput = 'canvas'; } catch (e) { detectEl = v; viewerState.detectInput = 'video'; }
+      } else {
+        viewerState.detectInput = 'video';
+      }
+      try { res = viewerState.landmarker.detectForVideo(detectEl, now); } catch (e) { if (!viewerState._detectWarned) { viewerState._detectWarned = true; console.warn('[viewer] detectForVideo 오류', e); } }
+      viewerState.lastDetectAt = now;
       const ms = performance.now() - t0;
       viewerState.ms = viewerState.ms ? viewerState.ms * 0.85 + ms * 0.15 : ms;
       processedFrame = true;
@@ -853,6 +1124,26 @@ function drawViewer() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   const rect = computeContainRect(cw, ch, viewerState.vw, viewerState.vh);
   viewerState.contentRect = rect;
+  // 회전 보정: 회전된 오프스크린 캔버스 프레임을 화면용 캔버스에 같은 contentRect 로 그린다
+  const isCam = viewerState.source === 'camera';
+  const rot = currentCameraRotation();
+  const useFeedCanvas = isCam && rot !== 0;
+  const feed = $('#videoCanvas');
+  const v = $('#video');
+  if (feed) {
+    feed.classList.toggle('hidden', !useFeedCanvas);
+    feed.classList.toggle('mirror', !!app.settings.mirror && isCam);
+    if (useFeedCanvas) {
+      if (feed.width !== pw || feed.height !== ph) {
+        feed.width = pw; feed.height = ph;
+        feed.style.width = cw + 'px'; feed.style.height = ch + 'px';
+      }
+      const fctx = feed.getContext('2d');
+      fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      fctx.clearRect(0, 0, cw, ch);
+      if (viewerState.rotCanvas) fctx.drawImage(viewerState.rotCanvas, rect.x, rect.y, rect.w, rect.h);
+    }
+  }
   const s = app.session;
   const motionId = s?.type === 'rom' ? (s.tasks?.[s.taskIndex]?.targets?.[s.targetIndex]?.motionId || null) : null;
   const stats = drawPoseOverlay(ctx, {
@@ -865,8 +1156,8 @@ function drawViewer() {
   });
   viewerState.overlayStats = stats;
   viewerState.lowVisCount = stats.lowVisCount;
-  const v = $('#video');
-  v.classList.toggle('mirror', !!app.settings.mirror && viewerState.source === 'camera');
+  v.classList.toggle('mirror', !!app.settings.mirror && isCam && !useFeedCanvas);
+  v.classList.toggle('offscreen', useFeedCanvas);
 }
 
 /* ── 시뮬레이션 프레임 ── */
@@ -885,7 +1176,7 @@ function simRomFrame(now, s) {
   const target = t.targets[s.targetIndex] || t.targets[0];
   const motion = MOTIONS[target.motionId];
   const targetVal = motion.sim[target.side || 'L'];
-  if (s.phase === 'guide' || s.phase === 'idle') return simulatePose(view, target.motionId, target.side, 0);
+  if (s.phase === 'guide' || s.phase === 'idle' || s.phase === 'gate') return simulatePose(view, target.motionId, target.side, 0);
   const speed = Math.max(1, app.settings.demoSpeed || 1);
   const ease = (x) => { const c = Math.max(0, Math.min(1, x)); return c * c * (3 - 2 * c); };
   const elapsed = Math.max(0, now - s.phaseStart);
@@ -996,7 +1287,7 @@ function updatePrevButton() {
   const btn = $('#btnPrevMotion');
   if (!btn) return;
   const s = app.session;
-  if (!s || s.type !== 'rom') { btn.disabled = true; btn.hidden = !!s; btn.title = ''; return; }
+  if (!s || s.type !== 'rom') { btn.disabled = true; btn.hidden = !!s; btn.title = ''; updateNextButton(); return; }
   btn.hidden = false;
   const t = s.tasks[s.taskIndex];
   const phaseOk = !!s.phase && !['idle', 'calibrating', 'done'].includes(s.phase);
@@ -1010,6 +1301,53 @@ function updatePrevButton() {
   } else {
     btn.title = '이전 항목 재측정 (첫 항목에서는 사용할 수 없습니다)';
   }
+  updateNextButton();
+}
+
+/** 하단 `다음 →` (건너뛰기) 버튼 상태 — ROM 측정 항목에서만 활성, 기준 자세 등록 중에는 비활성 */
+function updateNextButton() {
+  const btn = $('#btnNextMotion');
+  if (!btn) return;
+  const s = app.session;
+  if (!s || s.type !== 'rom') { btn.disabled = true; btn.hidden = !!s; btn.title = ''; return; }
+  btn.hidden = false;
+  const t = s.tasks[s.taskIndex];
+  const can = !!t && t.kind === 'measure' && !['idle', 'calibrating', 'done'].includes(s.phase);
+  btn.disabled = !can;
+  const tg = can ? t.targets[s.targetIndex] : null;
+  const m = tg ? MOTIONS[tg.motionId] : null;
+  btn.title = can
+    ? `현재 항목 건너뛰기 — ${m?.nameKo || ''}${tg?.side ? ` · ${SIDE_KO[tg.side]}` : ''}`
+    : '건너뛸 수 있는 측정 항목이 아닙니다';
+}
+
+/** `다음 →` — 현재 항목을 미측정(건너뜀)으로 표시하고 바로 다음 항목으로 이동 */
+function skipCurrentTarget() {
+  const s = app.session;
+  if (!s || s.type !== 'rom') return;
+  const t = s.tasks[s.taskIndex];
+  if (!t || t.kind !== 'measure') return;
+  if (['idle', 'calibrating', 'done'].includes(s.phase)) return;
+  const tg = t.targets[s.targetIndex];
+  if (!tg) return;
+  const m = MOTIONS[tg.motionId];
+  const label = `${m?.nameKo || tg.motionId}${tg.side ? ` · ${SIDE_KO[tg.side]}` : ''}`;
+  clearTimeout(app._advanceTimer); clearTimeout(app._autoArmTimer); clearTimeout(app._autoStartTimer);
+  app.audio.stopSpeech();
+  // 같은 항목의 기존 기록(재측정 중 건너뛰기 포함)을 지우고 '건너뜀' 항목으로 남긴다
+  for (let i = s.results.length - 1; i >= 0; i--) {
+    if (s.results[i].motionId === tg.motionId && (s.results[i].side || null) === (tg.side || null)) { s.results.splice(i, 1); break; }
+  }
+  s.results.push({ motionId: tg.motionId, side: tg.side || null, view: t.view, value: null, skipped: true, recordedAt: nowIso() });
+  // 건너뛴 직후에는 연속 자동으로 바로 시작하지 않고 안내 후 사용자가 누를 때까지 대기
+  s.autoChain = false;
+  s.userStartedMeasure = false;
+  s.reMeasureNotice = `이전 항목 건너뜀(${label})`;
+  s.phase = 'guide'; s.phaseStart = performance.now();
+  s.currentValue = null; s.valueWindow = []; s.extreme = null; s.extremeWindow = [];
+  app.audio.beep(520, 0.08);
+  toast(`건너뜀 — ${label}`, '', 1800);
+  advanceTarget();
 }
 
 function previousRomTarget() {
@@ -1097,7 +1435,7 @@ function startAssessment() {
       tasks: buildTasks(s.views), taskIndex: 0, targetIndex: 0,
       results: [], baselines: {}, phase: 'idle', phaseStart: 0, startedAt: nowIso(),
       currentValue: null, calibFrames: [], startValue: null, extreme: null, lastImprove: 0, trackingStartAt: 0,
-      valueWindow: [], userStartedMeasure: false, autoChain: false, reMeasureNotice: null,
+      valueWindow: [], extremeWindow: [], userStartedMeasure: false, autoChain: false, reMeasureNotice: null,
     };
   } else {
     app.session = {
@@ -1152,7 +1490,7 @@ function beginTask() {
   clearTimeout(app._autoStartTimer);
   clearTimeout(app._autoArmTimer);
   s.phase = 'guide'; s.phaseStart = performance.now();
-  s.startValue = null; s.extreme = null; s.currentValue = null; s.valueWindow = [];
+  s.startValue = null; s.extreme = null; s.currentValue = null; s.valueWindow = []; s.extremeWindow = [];
   setStartButton('시작', false);
   hideRecordedToast(); hideCountdown();
   renderGuide();
@@ -1249,19 +1587,25 @@ function startCurrentTask(source = 'user') {
     s.autoChain = false;
     const tg = t.targets[s.targetIndex];
     const m = MOTIONS[tg.motionId];
-    s.phase = 'armed'; s.phaseStart = performance.now(); s.startValue = null; s.extreme = null; s.valueWindow = [];
+    s.valueWindow = []; s.extremeWindow = [];
     // 직전 동작 자세의 스무딩 잔상이 새 동작 시작값(startValue)을 오염시키지 않도록 필터 초기화
     viewerState.filter.reset();
+    const label = `${tg.side ? `${SIDE_KO[tg.side]} ` : ''}${m.nameKo}`;
     if (source === 'auto') {
-      const label = `${tg.side ? `${SIDE_KO[tg.side]} ` : ''}${m.nameKo}`;
-      app.audio.speak(`${label}. 시작`);
+      // 안정 대기 게이트 — 최소 쿨다운(autoCooldownMs) + 기본 자세 복귀가 확인돼야 움직임 감지 시작
+      s.phase = 'gate'; s.phaseStart = performance.now(); s.startValue = null; s.extreme = null;
+      app.audio.speak(`${label}. 준비`);
+      showBigNotice('안정 대기', 1000, false);
+      setGuideStatus('안정 대기 — 기본 자세로 돌아가 잠시 기다리면 시작합니다.', '');
+      setStartButton('준비 중…', true);
     } else {
+      s.phase = 'armed'; s.phaseStart = performance.now(); s.startValue = null; s.extreme = null;
       app.audio.speak('시작');
+      app.lastAnnouncement = { text: '시작', at: Date.now() };
+      showBigNotice('시작!', 900, true);
+      setGuideStatus(s.reMeasureNotice ? `${s.reMeasureNotice} · 움직임을 감지하고 있습니다…` : '움직임을 감지하고 있습니다…', s.reMeasureNotice ? 'ok' : '');
+      setStartButton('측정 중…', true);
     }
-    app.lastAnnouncement = { text: '시작', at: Date.now() };
-    showBigNotice('시작!', 900, true);
-    setGuideStatus(s.reMeasureNotice ? `${s.reMeasureNotice} · 움직임을 감지하고 있습니다…` : '움직임을 감지하고 있습니다…', s.reMeasureNotice ? 'ok' : '');
-    setStartButton('측정 중…', true);
   }
   updatePrevButton();
 }
@@ -1326,11 +1670,29 @@ function finishCalibration(now) {
 }
 
 function processRomValue(now, value, motion, target, s, t) {
+  // 안정 대기 게이트 — 자동 진행 직후 최소 쿨다운 + 기본 자세(0° 근처) 복귀 확인 뒤에만 움직임 감지 시작
+  if (s.phase === 'gate') {
+    const cooldown = Math.max(0, Number(app.settings.autoCooldownMs) || AUTO_COOLDOWN_DEFAULT);
+    const elapsed = now - s.phaseStart;
+    if (elapsed < cooldown) return;
+    const tol = Math.max(12, (motion.minMove || 10) * 1.2);
+    const lowOk = motion.staticOk ? true : (value == null || Math.abs(value) <= tol);
+    if (!lowOk && elapsed < cooldown + GATE_EXTRA_WAIT_MS) return;
+    s.phase = 'armed'; s.phaseStart = now; s.startValue = null; s.extreme = null; s.valueWindow = []; s.extremeWindow = [];
+    app.audio.beep(880, 0.06);
+    app.lastAnnouncement = { text: '시작', at: Date.now() };
+    showBigNotice('시작!', 900, true);
+    app.audio.speak('시작');
+    setGuideStatus(s.reMeasureNotice ? `${s.reMeasureNotice} · 움직임을 감지하고 있습니다…` : '움직임을 감지하고 있습니다…', s.reMeasureNotice ? 'ok' : '');
+    setStartButton('측정 중…', true);
+    updatePrevButton();
+    return;
+  }
   if (s.phase === 'armed') {
     if (now - s.phaseStart > 25000) {
       s.phase = 'guide';
       s.valueWindow = [];
-      setGuideStatus('움직임이 감지되지 않았습니다. 자세를 확인한 뒤 다시 ‘시작’을 눌러 주세요.', 'warn');
+      setGuideStatus('움직임이 감지되지 않았습니다. 자세를 확인한 뒤 다시 ‘시작’을 누르거나, 통증 등으로 어렵다면 ‘다음 →’으로 건너뛰세요.', 'warn');
       setStartButton('시작', false);
       updatePrevButton();
       if (app.settings.simulation && app.settings.demoAutoStart) scheduleAutoStart();
@@ -1339,33 +1701,51 @@ function processRomValue(now, value, motion, target, s, t) {
     if (value == null) return;
     if (s.startValue == null) s.startValue = value;
     const span = Math.abs(motion.aaos[1] - motion.aaos[0]) || 20;
-    const startTh = motion.track === 'min' ? 8 : Math.max(3, Math.min(12, span * 0.08));
+    // 동작별 유의미한 최소 움직임(minMove) — 흔들림만으로 시작→정지→캡처되는 헛찍힘 방지
+    const startTh = motion.staticOk ? 2 : (motion.minMove != null ? motion.minMove : (motion.track === 'min' ? 8 : Math.max(8, Math.min(20, span * 0.1))));
     let moved;
     if (motion.track === 'min') moved = (value - s.startValue) >= startTh;
     else if (motion.staticOk) moved = value >= 2;
     else moved = (value - s.startValue) >= startTh;
     if (moved) {
       s.phase = 'tracking'; s.trackingStartAt = now;
-      s.extreme = value; s.lastImprove = now;
+      s.extreme = value; s.lastImprove = now; s.extremeWindow = [value];
       setGuideStatus('최대 자세에서 약 1초 정지하면 자동으로 기록됩니다.', 'ok');
       setStartButton('측정 중…', true);
     }
     return;
   }
   if (s.phase === 'tracking') {
-    if (value == null) return;
-    if (motion.track === 'min') {
-      if (value < s.extreme - 0.25) { s.extreme = value; s.lastImprove = now; }
-    } else if (value > s.extreme + 0.25) { s.extreme = value; s.lastImprove = now; }
+    if (value != null) {
+      const isMin = motion.track === 'min';
+      const improved = isMin ? value < s.extreme - 0.25 : value > s.extreme + 0.25;
+      if (improved) {
+        s.extreme = value; s.lastImprove = now;
+        s.extremeWindow = [value];
+      } else if (Math.abs(value - s.extreme) <= ROM_EXTREME_TOL) {
+        // 실제 도달해 정지한 구간의 최근 프레임을 모아 중앙값으로 기록(단일 프레임 스파이크 차단)
+        if (!Array.isArray(s.extremeWindow)) s.extremeWindow = [s.extreme];
+        s.extremeWindow.push(value);
+        while (s.extremeWindow.length > ROM_HOLD_MEDIAN_N) s.extremeWindow.shift();
+      }
+    }
+    // 저신뢰(wrist 등)로 value 가 null 이어도 정지 시간이 충분히 지났으면 보유한 최대 구간으로 기록한다
     const stable = now - s.lastImprove;
-    if (stable >= HOLD_MS && now - s.trackingStartAt >= HOLD_MS) {
+    if (s.extreme != null && stable >= HOLD_MS && now - s.trackingStartAt >= HOLD_MS) {
       recordRomValue(now, motion, target, t, s);
     }
   }
 }
 
+/** 최대(또는 최소) 구간 중앙값 — 최근 3~5프레임 창이 비어 있으면 극값을 그대로 사용 */
+function pickHoldMedian(windowVals, extreme) {
+  const vals = (Array.isArray(windowVals) && windowVals.length ? windowVals : [extreme]).filter((v) => v != null && Number.isFinite(v));
+  if (!vals.length) return extreme;
+  return medianOfWindow(vals.slice(-ROM_HOLD_MEDIAN_N));
+}
+
 function recordRomValue(now, motion, target, t, s) {
-  const rounded = Math.round(s.extreme);
+  const rounded = Math.round(pickHoldMedian(s.extremeWindow, s.extreme));
   s.results.push({ motionId: target.motionId, side: target.side || null, view: t.view, value: rounded, recordedAt: nowIso() });
   s.phase = 'recorded'; s.phaseStart = now;
   s.reMeasureNotice = null;
@@ -1531,7 +1911,7 @@ function renderSessionPanel() {
   if (s.type === 'rom') {
     const t = s.tasks[s.taskIndex];
     const total = s.tasks.length;
-    const resMap = new Map(s.results.map((r) => [`${r.motionId}__${r.side || 'N'}`, r.value]));
+    const resMap = new Map(s.results.map((r) => [`${r.motionId}__${r.side || 'N'}`, r]));
     let items = '';
     for (const task of s.tasks) {
       const isCurrentTask = task === t;
@@ -1543,8 +1923,10 @@ function renderSessionPanel() {
         const key = `${tg.motionId}__${tg.side || 'N'}`;
         const m = MOTIONS[tg.motionId];
         const isCur = isCurrentTask && (task.isGroup || task.targets[s.targetIndex] === tg);
-        const val = resMap.get(key);
-        items += `<li class="task-item ${val != null ? 'done' : ''} ${isCur ? 'current' : ''}"><span class="ti-name">${m.nameKo}${tg.side ? ` · ${SIDE_KO[tg.side]}` : ''}</span><span class="ti-val">${val != null ? `${val}°` : '—'}</span></li>`;
+        const res = resMap.get(key);
+        const val = res ? res.value : undefined;
+        const skipped = !!res?.skipped;
+        items += `<li class="task-item ${res ? 'done' : ''} ${skipped ? 'skipped' : ''} ${isCur ? 'current' : ''}"><span class="ti-name">${m.nameKo}${tg.side ? ` · ${SIDE_KO[tg.side]}` : ''}</span><span class="ti-val">${skipped ? '건너뜀' : val != null ? `${val}°` : '—'}</span></li>`;
       }
     }
     const curTitle = t ? (t.kind === 'calibrate' ? `${VIEWS[t.view].nameKo} · 준비 자세` : t.isGroup ? t.title : `${t.title}${t.side ? ` · ${SIDE_KO[t.side]}` : ''}`) : '';
@@ -1583,8 +1965,12 @@ async function finishSession() {
       base.items = base.items.map((it) => {
         const nv = s.results.find((r) => r.motionId === it.motionId && (r.side || null) === (it.side || null));
         if (!nv) return it;
+        if (nv.skipped) {
+          base.editHistory = [...(base.editHistory || []), { at: nowIso(), type: 'skip', rowId: `${it.motionId}__${it.side || 'N'}`, from: it.value, to: null }];
+          return { ...it, value: null, skipped: true, recordedAt: nv.recordedAt, editedAt: nowIso() };
+        }
         base.editHistory = [...(base.editHistory || []), { at: nowIso(), type: 'remeasure', rowId: `${it.motionId}__${it.side || 'N'}`, from: it.value, to: nv.value }];
-        return { ...it, value: nv.value, recordedAt: nv.recordedAt, editedAt: nowIso() };
+        return { ...it, value: nv.value, skipped: false, recordedAt: nv.recordedAt, editedAt: nowIso() };
       });
       base.updatedAt = nowIso();
       saved = await app.store.saveAssessment(base);
@@ -1712,22 +2098,26 @@ function romResultHtml(R) {
   const viewsLabel = (assessment.views || []).map((v) => VIEWS[v]?.nameKo || v).join(' → ');
   const age = ageFromBirth(patient?.birthDate);
   const selected = R.selectedForRemeasure || new Set();
-  const badge = (st, pct) => (st === '정상' ? 'status-normal' : st === '증가' ? 'status-increase' : (pct >= 50 ? 'status-limit' : 'status-warn'));
+  const badge = (st, pct) => (st === '건너뜀' ? 'status-skipped' : st === '정상' ? 'status-normal' : st === '증가' ? 'status-increase' : (pct >= 50 ? 'status-limit' : 'status-warn'));
   const rowsHtml = rows.map((r) => {
-    const diffCls = r.diff < 0 ? 'diff-neg' : r.diff > 0 ? 'diff-pos' : 'diff-zero';
-    const diffTxt = `${r.diff > 0 ? '+' : ''}${r.diff}°`;
-    return `<tr data-row-id="${r.rowId}" class="${selected.has(r.rowId) ? 'selected-row' : ''}">
+    const skipped = !!r.skipped;
+    const diffCls = skipped ? 'diff-zero' : r.diff < 0 ? 'diff-neg' : r.diff > 0 ? 'diff-pos' : 'diff-zero';
+    const diffTxt = skipped ? '—' : `${r.diff > 0 ? '+' : ''}${r.diff}°`;
+    const valueCell = skipped
+      ? '<span class="value-skipped">—</span>'
+      : `<button type="button" class="value-btn ${r.editedAt ? 'edited' : ''}" data-edit-row="${r.rowId}" title="눌러서 최대값 수정">${r.value}°</button>`;
+    return `<tr data-row-id="${r.rowId}" class="${selected.has(r.rowId) ? 'selected-row' : ''}${skipped ? ' skipped-row' : ''}">
       <td class="no-print col-check"><input type="checkbox" class="remeasure-check" data-row-id="${r.rowId}" ${selected.has(r.rowId) ? 'checked' : ''} aria-label="재측정 선택 ${esc(r.nameKo)}"></td>
       <td><span class="item-name">${esc(r.nameKo)}${r.side ? `<span class="side-chip">${SIDE_KO[r.side]}</span>` : ''}</span><span class="item-view">${VIEWS[r.view]?.nameKo || r.view} · ${esc(r.nameEn)}</span></td>
-      <td class="num"><button type="button" class="value-btn ${r.editedAt ? 'edited' : ''}" data-edit-row="${r.rowId}" title="눌러서 최대값 수정">${r.value}°</button></td>
+      <td class="num">${valueCell}</td>
       <td class="num">${r.aaosMin} ~ ${r.aaosMax}°</td>
       <td class="num ${diffCls}">${diffTxt}</td>
       <td><span class="status-badge ${badge(r.status, r.deficitPct)}">${r.status}</span></td>
-      <td class="num">${r.deficitPct}%</td>
+      <td class="num">${skipped ? '—' : `${r.deficitPct}%`}</td>
       <td class="num">${r.cdcAvg != null ? `${r.cdcAvg}° <span class="item-view">(${r.cdcBand})</span>` : '—'}</td>
       <td class="num">${r.cdcDiff != null ? `${r.cdcDiff > 0 ? '+' : ''}${r.cdcDiff}°` : '—'}</td>
       <td class="num">${r.sideDiff != null ? `${r.sideDiff}°` : '—'}</td>
-      <td class="num">${r.prevDiff != null ? `${r.prevDiff > 0 ? '+' : ''}${r.prevDiff}°` : (prev ? '—' : '첫 평가')}</td>
+      <td class="num">${skipped ? '—' : r.prevDiff != null ? `${r.prevDiff > 0 ? '+' : ''}${r.prevDiff}°` : (prev ? '—' : '첫 평가')}</td>
     </tr>`;
   }).join('');
 
@@ -1748,6 +2138,7 @@ function romResultHtml(R) {
       <span class="sum-chip good">정상 ${sum.normal}</span>
       <span class="sum-chip limit">제한 ${sum.limited}</span>
       <span class="sum-chip increase">증가 ${sum.increased}</span>
+      ${sum.skipped ? `<span class="sum-chip warn">건너뜀 ${sum.skipped}</span>` : ''}
       <span class="sum-chip">최대 좌우 차이 ${sum.maxSideDiff}°</span>
     </div>
     <div class="table-wrap">
@@ -1760,6 +2151,7 @@ function romResultHtml(R) {
       </table>
     </div>
     <p class="footnote">· <b>측정값</b> 버튼을 누르면 최대값을 직접 수정할 수 있습니다. 왼쪽 체크박스로 재측정할 항목을 고른 뒤 아래 ‘선택 항목 재측정’을 누르세요.
+      · <b>건너뜀</b>은 통증 등으로 움직이지 못해 측정하지 않고 넘긴 항목입니다. 체크박스로 선택해 언제든 다시 잴 수 있습니다.
       · 차이(−)는 AAOS 정상 상한보다 작음(제한 방향), (+)는 큼(증가)입니다. 부족률(%) = 정상 상한 대비 부족 비율.
       · <b>상태</b>: 굴곡·외전형은 부족률 20% 초과 시 ‘제한’, 정상 상한 초과 시 ‘증가’, 그 외 ‘정상’. 신전 항목은 신전 부족 5° 초과 시 ‘제한’, 정상 허용 과신전을 넘으면 ‘증가’.</p>
     ${painCardHtml(assessment)}
@@ -2089,7 +2481,7 @@ async function startRemeasure() {
     type: 'rom', mode: 'remeasure', patientId: R.assessment.patientId, views: viewsNeeded,
     tasks, taskIndex: 0, targetIndex: 0, results: [], baselines: {}, phase: 'idle', phaseStart: 0,
     startedAt: nowIso(), currentValue: null, calibFrames: [], startValue: null, extreme: null, lastImprove: 0, trackingStartAt: 0,
-    valueWindow: [], userStartedMeasure: false, autoChain: false, reMeasureNotice: null,
+    valueWindow: [], extremeWindow: [], userStartedMeasure: false, autoChain: false, reMeasureNotice: null,
   };
   app.audio.unlock();
   await enterAssessScreenAndStart();
@@ -2190,7 +2582,7 @@ function showShareView(summary) {
       <div class="share-head"><span class="chip">관절가동범위(ROM)</span><span class="muted small">${X.dateLabel(summary.at)}</span></div>
       <div class="patient-card"><span>환자 <b>${esc(summary.name || '-')}</b></span><span>사번 <b>${esc(summary.employeeId || '-')}</b></span></div>
       <table class="share-table"><thead><tr><th>항목</th><th>좌우</th><th class="num">측정값</th><th class="num">AAOS 정상</th><th>상태</th><th class="num">부족률</th></tr></thead><tbody>
-        ${(summary.rows || []).map((r) => `<tr><td>${esc(r.m)}</td><td>${r.s ? SIDE_KO[r.s] : '—'}</td><td class="num"><b>${r.val}°</b></td><td class="num">0 ~ ${r.max}°</td><td>${esc(r.st)}</td><td class="num">${r.pct}%</td></tr>`).join('')}
+        ${(summary.rows || []).map((r) => `<tr><td>${esc(r.m)}</td><td>${r.s ? SIDE_KO[r.s] : '—'}</td><td class="num"><b>${r.val == null ? '—' : `${r.val}°`}</b></td><td class="num">0 ~ ${r.max}°</td><td>${esc(r.st)}</td><td class="num">${r.pct == null ? '—' : `${r.pct}%`}</td></tr>`).join('')}
       </tbody></table></div>`;
   } else if (summary.balance) {
     const b = summary.balance;
@@ -2250,6 +2642,8 @@ function bindGlobalEvents() {
   // 뷰어
   $('#btnStartMotion').addEventListener('click', () => { app.audio.unlock(); startCurrentTask(); });
   $('#btnPrevMotion')?.addEventListener('click', () => { app.audio.unlock(); previousRomTarget(); });
+  $('#btnNextMotion')?.addEventListener('click', () => { app.audio.unlock(); skipCurrentTarget(); });
+  $('#btnQuickRotate')?.addEventListener('click', () => { app.audio.unlock(); cycleCameraRotation(); });
   $('#btnViewerSize').addEventListener('click', () => setViewerMini(!$('#viewer').classList.contains('mini')));
   $('#btnViewerSettings').addEventListener('click', async () => {
     const panel = $('#settingsOverlay');
@@ -2273,7 +2667,7 @@ function bindGlobalEvents() {
   $('#btnExportLink').addEventListener('click', exportResultLink);
   document.addEventListener('click', (e) => { if (!e.target.closest('#exportSplit')) toggleExportMenu(false); });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { toggleExportMenu(false); $('#settingsOverlay').classList.add('hidden'); }
+    if (e.key === 'Escape') { toggleExportMenu(false); $('#settingsOverlay').classList.add('hidden'); document.querySelectorAll('.dob-sheet-backdrop').forEach((el) => el.remove()); }
   });
   document.addEventListener('keydown', handleShutterKey);
   window.addEventListener('hashchange', () => { if (location.hash.startsWith('#share=')) checkShareHash(); });
@@ -2288,6 +2682,7 @@ async function boot() {
     app.audio.attachFlash(document.getElementById('flash'));
     await reloadData();
     renderHeader();
+    syncRotationUI();
     renderHome();
     bindGlobalEvents();
     bindSettings($('#viewerSettingsBody'));
@@ -2308,7 +2703,9 @@ Object.assign(app, {
   startRemeasure, savePain, abortAssessment, exportResultPdf, exportResultPng, exportResultCsv, exportResultLink,
   showExportDone, openSettingsModal, settingsHtml, setViewerMini, checkShareHash, showShareView, openVersionModal,
   startCurrentTask, beginTask, finishSession, handlePoseFrame, drawViewer, buildSimFrame,
-  previousRomTarget, updatePrevButton, handleShutterKey, smoothRomValue, lastRecordedInView,
+  previousRomTarget, updatePrevButton, updateNextButton, skipCurrentTarget, handleShutterKey, smoothRomValue, lastRecordedInView, pickHoldMedian,
+  setCameraRotation, cycleCameraRotation, applyCameraRotation, currentCameraRotation, drawRotatedSourceFrame,
+  parseDobInput, dobLabel, openDobPicker,
   // 계산·검증 유틸
   computeRaw, computeAngle, buildBaselineFromFrames, simulatePose, simulateBalancePose, computeCenterOfMass,
   buildRomRows, buildBalanceResult, computeFootMetrics, buildShareSummary, computeContainRect,

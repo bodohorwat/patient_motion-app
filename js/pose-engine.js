@@ -31,6 +31,10 @@ export const POSE_CONNECTIONS = [
 
 /* ───────────────────────── 벡터 유틸 ───────────────────────── */
 const DEG = 180 / Math.PI;
+// 어깨 내·외회전 허용 위팔 들기 각(°) — 정면 카메라에서 약간 처진 팔(45°)부터 머리 위(135°)까지
+const ROT_ELEV_MIN = 45;
+const ROT_ELEV_MAX = 135;
+export const ROT_ELEV_RANGE = [ROT_ELEV_MIN, ROT_ELEV_MAX];
 const sub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
 const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
 const mul = (a, s) => ({ x: a.x * s, y: a.y * s, z: a.z * s });
@@ -85,9 +89,10 @@ export class PoseFilter {
   constructor(opts = {}) {
     this.opts = opts;
     this.filters = { image: [], world: [] };
+    this.resetCount = 0;
   }
 
-  reset() { this.filters = { image: [], world: [] }; }
+  reset() { this.filters = { image: [], world: [] }; this.resetCount += 1; }
 
   filter(frame, tSec) {
     const out = { image: [], world: [] };
@@ -203,9 +208,21 @@ export function computeRaw(world, baseline = null, visThreshold = 0.5) {
       const fa = dot(fore, down); const fb = dot(fore, forward);
       res.elbowSag[side] = Math.atan2(ua * fb - ub * fa, ua * fa + ub * fb) * DEG;
 
-      // 어깨 회전 — 위팔 90° 외전 자세에서 전완의 상하 각(위 = 외회전)
-      if (res.shoulderElev[side] != null && res.shoulderElev[side] > 65 && res.shoulderElev[side] < 115) {
-        res.shoulderRotElev[side] = Math.atan2(dot(fore, up), dot(fore, forward)) * DEG;
+      // 어깨 회전 — 위팔 90° 외전(허용 45°~135°) 자세에서 전완의 상하 각.
+      //  - 기준각: 전완을 "위팔 축에 수직인 평면"에 투영한 뒤 몸통 up/forward 성분으로 atan2.
+      //    팔이 약간 처져도(45°~135°) 회전각이 유지되고, L/R 모두 같은 몸통 기준이라 부호가 대칭(위 = +외회전).
+      //  - v1.2.0까지의 65°~115° 제한은 팔이 조금만 처져도 계속 null을 돌려 내회전이 측정되지 않았음.
+      if (res.shoulderElev[side] != null && res.shoulderElev[side] >= ROT_ELEV_MIN && res.shoulderElev[side] <= ROT_ELEV_MAX) {
+        const upper = norm(sub(world[S.elbow], world[S.shoulder]));
+        const upP = sub(up, mul(upper, dot(up, upper)));
+        const fwdP = sub(forward, mul(upper, dot(forward, upper)));
+        const fPerp = sub(fore, mul(upper, dot(fore, upper)));
+        const nUp = len(upP); const nFwd = len(fwdP); const nPerp = len(fPerp);
+        if (nUp > 0.2 && nFwd > 0.2 && nPerp > 0.2) {
+          res.shoulderRotElev[side] = Math.atan2(dot(fPerp, upP) / nUp, dot(fPerp, fwdP) / nFwd) * DEG;
+        } else {
+          res.shoulderRotElev[side] = Math.atan2(dot(fore, up), dot(fore, forward)) * DEG;
+        }
       }
       // 전완 회내(−)/회외(+) — 엄지−손목 벡터(전완 축에 수직 성분)
       if (ok(S.thumb) && res.shoulderElev[side] != null && res.shoulderElev[side] < 45) {

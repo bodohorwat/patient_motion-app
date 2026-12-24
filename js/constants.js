@@ -3,8 +3,8 @@
 // 버전을 올릴 때: APP_VERSION · APP_TAG · APP_RELEASES(맨 위) → CHANGELOG.md → README.md → git 태그
 
 export const APP_NAME = '환자 동작 평가';
-export const APP_VERSION = '1.2.0';
-export const APP_TAG = 'v1.2.0';
+export const APP_VERSION = '1.3.0';
+export const APP_TAG = 'v1.3.0';
 export const SCHEMA_VERSION = 3;          // IndexedDB / 백업 JSON 스키마 버전
 export const MIN_SUPPORTED_SCHEMA = 1;    // 복원 시 마이그레이션으로 받아들일 수 있는 최소 버전
 export const REFERENCE_VERSION = '2026-12-23';
@@ -35,6 +35,11 @@ export const MIGRATIONS = [
 // (최신 버전이 위에 오도록 정렬 — 버전 이력 모달에서 그대로 렌더링)
 // tag: nil이면 Git 태그 없이 커밋으로만 배포된 중간 패치입니다.
 export const APP_RELEASES = [
+  {
+    version: '1.3.0', tag: 'v1.3.0', date: '2026-12-24', commit: null,
+    title: '카메라 회전 보정 · 오른쪽 어깨 내회전 수정 · 다음 건너뛰기 · 헛찍힘 방지 · 생년월일 롤 피커',
+    note: '세로(90°)로 설치한 USB 카메라(모티피지오)용 회전 보정 0°/90°/180°/270°(오프스크린 캔버스 회전 프레임을 MediaPipe 입력으로 전달, 화면·스켈레톤·가이드 동일 좌표계, HUD 간편 ↻ 버튼), 어깨 내·외회전 각도 계산을 위팔 축 수직 평면 투영으로 개선하고 팔 들기 허용 범위를 45°~135°로 완화(좌우 대칭 양수 검증) 및 저신뢰로 인한 무한 대기 제거, 하단 다음 → 건너뛰기 버튼과 결과지 건너뜀 배지, 안정 대기 게이트(1.5초 쿨다운 + 기본 자세 복귀 확인)·동작별 최소 움직임 상향·실제 최대 구간 최근 5프레임 중앙값 기록, 회원 생년월일 6/8자리 자동변환(790726 → 1979-07-26)과 년·월·일 롤(휠) 피커.',
+  },
   {
     version: '1.2.0', tag: 'v1.2.0', date: '2026-12-24', commit: null,
     title: '연속 자동 측정 · ← 이전 재측정 · 어깨 외전 각도 버그 수정 · 원격 셔터',
@@ -81,6 +86,8 @@ export const DEFAULT_SETTINGS = {
   demoSpeed: 1,            // 데모 모드 진행 속도 배수
   demoAutoStart: true,     // 데모 모드에서 '시작' 자동 진행
   autoAdvanceMeasure: true, // 캡처 후 다음 동작 자동 측정 시작 (연속 자동 측정, 기본 ON)
+  autoCooldownMs: 1500,    // 자동 진행 시 안정 대기 게이트 최소 쿨다운(ms)
+  cameraRotation: 0,       // 카메라 회전 보정 (°) — 0/90/180/270 (세로로 설치된 USB 카메라 대응)
   storageMode: 'owner',    // 'owner' | 'share'
   visibilityThreshold: 0.5, // 신뢰도(visibility) 이 값 미만은 빨간 빈 점 + 각도 계산 제외
   showSkeleton: true,

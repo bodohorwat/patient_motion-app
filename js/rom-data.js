@@ -90,6 +90,7 @@ export const MOTIONS = {
     nameKo: '어깨 외전', nameEn: 'Shoulder Abduction', bilateral: true,
     aaos: [0, 180], aaosNote: 'AAOS 0–180°', cdcKey: null,
     measure: 'shoulderElev', track: 'max',
+    minMove: 20,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 170, R: 140 },
     guide: '팔을 몸 옆에 두고, {side} 팔을 옆으로 천천히 최대한 올려 주세요. 팔꿈치는 펴 주세요.',
     tip: '견갑 거상·몸통 기울임 없이',
@@ -100,6 +101,7 @@ export const MOTIONS = {
     nameKo: '어깨 내전', nameEn: 'Shoulder Horizontal Adduction', bilateral: true,
     aaos: [0, 130], aaosNote: 'AAOS 수평내전 0–130° · 팔을 몸 앞으로 가로질러 반대쪽 어깨 방향으로', cdcKey: null,
     measure: 'shoulderHoriz', track: 'max',
+    minMove: 20,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 129, R: 118 },
     guide: '팔을 옆으로 90도 든 뒤, 몸 앞을 가로질러 반대쪽 어깨 방향으로 {side} 팔을 최대한 보내 주세요.',
     tip: '몸통 회전 없이 팔만 가로질러',
@@ -110,6 +112,7 @@ export const MOTIONS = {
     nameKo: '팔꿈치 운반각', nameEn: 'Elbow Carrying Angle', bilateral: true,
     aaos: [5, 20], aaosNote: '임상 참고 5–15°(AAOS 원표 없음, 출처별 5–20°)', cdcKey: null,
     measure: 'carrying', track: 'max', staticOk: true, band: true,
+    minMove: 2,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 13, R: 12 },
     guide: '{side} 팔을 몸 옆에 펴고 손바닥을 앞으로 향하게 한 뒤, 팔꿈치를 편 자세를 그대로 유지해 주세요.',
     tip: '팔을 자연스럽게 펴고 손바닥 정면',
@@ -120,6 +123,7 @@ export const MOTIONS = {
     nameKo: '어깨 내회전', nameEn: 'Shoulder Internal Rotation', bilateral: true,
     aaos: [0, 70], aaosNote: 'AAOS 0–70° · 팔꿈치 90° 굴곡 자세', cdcKey: null,
     measure: 'shoulderRot', track: 'max', sign: -1,
+    minMove: 15,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 69, R: 62 },
     guide: '{side} 팔을 옆으로 90도 들고 팔꿈치를 90도로 굽힌 뒤, 아래팔을 아래(몸 쪽)로 최대한 천천히 돌려 주세요.',
     tip: '팔꿈치 90° 굴곡 자세 유지 · 위팔은 90° 외전 유지',
@@ -130,6 +134,7 @@ export const MOTIONS = {
     nameKo: '어깨 외회전', nameEn: 'Shoulder External Rotation', bilateral: true,
     aaos: [0, 90], aaosNote: 'AAOS 0–90° · 팔꿈치 90° 굴곡 자세', cdcKey: null,
     measure: 'shoulderRot', track: 'max', sign: 1,
+    minMove: 15,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 88, R: 68 },
     guide: '{side} 팔을 옆으로 90도 들고 팔꿈치를 90도로 굽힌 뒤, 아래팔을 위로 최대한 천천히 돌려 주세요.',
     tip: '팔꿈치 90° 굴곡 자세 유지 · 위팔은 90° 외전 유지',
@@ -140,6 +145,7 @@ export const MOTIONS = {
     nameKo: '전완 회내', nameEn: 'Forearm Pronation', bilateral: true,
     aaos: [0, 80], aaosNote: 'AAOS 0–80° · 팔꿈치 90° 굴곡 · 엄지·손목 기준', cdcKey: 'pronation',
     measure: 'forearmRot', track: 'max', sign: -1,
+    minMove: 15,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 80, R: 77 },
     guide: '팔꿈치를 90도로 굽혀 몸에 붙이고, {side} 엄지를 안쪽(몸 쪽)으로 돌려 손바닥이 아래로 가게 최대한 돌려 주세요.',
     tip: '팔꿈치 90° 굴곡 · 위팔은 몸에 고정 · 엄지·손목 기준',
@@ -150,6 +156,7 @@ export const MOTIONS = {
     nameKo: '전완 회외', nameEn: 'Forearm Supination', bilateral: true,
     aaos: [0, 80], aaosNote: 'AAOS 0–80° · 팔꿈치 90° 굴곡 · 엄지·손목 기준', cdcKey: 'supination',
     measure: 'forearmRot', track: 'max', sign: 1,
+    minMove: 15,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 79, R: 75 },
     guide: '팔꿈치를 90도로 굽혀 몸에 붙이고, {side} 엄지를 바깥쪽으로 돌려 손바닥이 위로 가게 최대한 돌려 주세요.',
     tip: '팔꿈치 90° 굴곡 · 위팔은 몸에 고정 · 엄지·손목 기준',
@@ -160,6 +167,7 @@ export const MOTIONS = {
     nameKo: '고관절 외전', nameEn: 'Hip Abduction', bilateral: true,
     aaos: [0, 45], aaosNote: 'AAOS 0–45°', cdcKey: null,
     measure: 'hipAb', track: 'max', sign: 1,
+    minMove: 12,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 44, R: 41 },
     guide: '몸통을 똑바로 유지한 채 {side} 다리를 옆으로 천천히 최대한 벌려 주세요.',
     tip: '골반 기울임 없이 · 다리는 펴서',
@@ -170,6 +178,7 @@ export const MOTIONS = {
     nameKo: '고관절 내전', nameEn: 'Hip Adduction', bilateral: true,
     aaos: [0, 30], aaosNote: 'AAOS 0–30°', cdcKey: null,
     measure: 'hipAb', track: 'max', sign: -1,
+    minMove: 12,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 29, R: 27 },
     guide: '{side} 다리를 몸 앞을 가로질러 안쪽(반대쪽 다리 쪽)으로 최대한 가져가 주세요.',
     tip: '몸통 회전 없이 다리만 안쪽으로',
@@ -180,6 +189,7 @@ export const MOTIONS = {
     nameKo: '체간 측굴', nameEn: 'Trunk Lateral Flexion', bilateral: true,
     aaos: [0, 30], aaosNote: 'AAOS 흉요추 측굴 0–30°', cdcKey: null,
     measure: 'trunkLat', track: 'max', sign: 1,
+    minMove: 8,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 28, R: 29 },
     guide: '골반을 고정한 채 상체를 {side} 쪽으로 곧게 최대한 기울여 주세요.',
     tip: '골반·무릎 고정 · 상체만 옆으로',
@@ -192,6 +202,7 @@ export const MOTIONS = {
     nameKo: '어깨 굴곡', nameEn: 'Shoulder Flexion', bilateral: true,
     aaos: [0, 180], aaosNote: 'AAOS 0–180°', cdcKey: 'shoulder_flex',
     measure: 'shoulderElev', track: 'max',
+    minMove: 20,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 171, R: 141 },
     guide: '팔을 몸 옆에 두고, {side} 팔을 앞으로 천천히 최대한 들어 올려 주세요. 팔꿈치는 펴 주세요.',
     tip: '몸통 젖힘 없이 팔만 앞으로',
@@ -202,6 +213,7 @@ export const MOTIONS = {
     nameKo: '어깨 신전', nameEn: 'Shoulder Extension', bilateral: true,
     aaos: [0, 60], aaosNote: 'AAOS 0–60°', cdcKey: null,
     measure: 'shoulderSag', track: 'max', sign: -1,
+    minMove: 12,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 58, R: 50 },
     guide: '{side} 팔을 뒤로 천천히 최대한 펴 올려 주세요. 팔꿈치는 펴 주세요.',
     tip: '몸통 앞으로 기울임 없이',
@@ -212,6 +224,7 @@ export const MOTIONS = {
     nameKo: '팔꿈치 굴곡', nameEn: 'Elbow Flexion', bilateral: true,
     aaos: [0, 150], aaosNote: 'AAOS 0–150°', cdcKey: 'elbow_flex',
     measure: 'elbowSag', track: 'max', sign: 1,
+    minMove: 15,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 149, R: 144 },
     guide: '{side} 팔꿈치를 굽혀 손을 어깨 쪽으로 최대한 가져가 주세요.',
     tip: '위팔은 몸 옆에 고정',
@@ -222,6 +235,7 @@ export const MOTIONS = {
     nameKo: '팔꿈치 신전', nameEn: 'Elbow Extension', bilateral: true,
     aaos: [-5, 0], aaosNote: 'AAOS 0° (정상 변이 과신전 −5~0°) · +: 신전 부족, −: 과신전', cdcKey: 'elbow_ext', cdcAbs: true,
     measure: 'elbowSag', track: 'min', sign: 1,
+    minMove: 8,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: -1, R: 2 },
     guide: '{side} 팔꿈치를 굽혔다가 최대한 펴 주세요.',
     tip: '굽혔다가 최대한 펴기',
@@ -232,6 +246,7 @@ export const MOTIONS = {
     nameKo: '고관절 굴곡', nameEn: 'Hip Flexion', bilateral: true,
     aaos: [0, 120], aaosNote: 'AAOS 0–120°', cdcKey: 'hip_flex',
     measure: 'hipSag', track: 'max', sign: 1,
+    minMove: 15,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 119, R: 115 },
     guide: '무릎을 편 채 {side} 다리를 앞으로 천천히 최대한 들어 올려 주세요.',
     tip: '골반 후방경사 없이',
@@ -242,6 +257,7 @@ export const MOTIONS = {
     nameKo: '고관절 신전', nameEn: 'Hip Extension', bilateral: true,
     aaos: [0, 30], aaosNote: 'AAOS 0–30°', cdcKey: 'hip_ext',
     measure: 'hipSag', track: 'max', sign: -1,
+    minMove: 10,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 27, R: 19 },
     guide: '{side} 다리를 뒤로 천천히 최대한 펴 올려 주세요. 몸통은 똑바로 유지해 주세요.',
     tip: '몸통 앞으로 숙이지 않게',
@@ -252,6 +268,7 @@ export const MOTIONS = {
     nameKo: '무릎 굴곡', nameEn: 'Knee Flexion', bilateral: true,
     aaos: [0, 135], aaosNote: 'AAOS 0–135°', cdcKey: 'knee_flex',
     measure: 'kneeSag', track: 'max', sign: -1,
+    minMove: 20,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 134, R: 129 },
     guide: '{side} 무릎을 굽혀 발뒤꿈치를 엉덩이 쪽으로 최대한 가져가 주세요.',
     tip: '허벅지는 수직으로 유지',
@@ -262,6 +279,7 @@ export const MOTIONS = {
     nameKo: '무릎 신전', nameEn: 'Knee Extension', bilateral: true,
     aaos: [-10, 0], aaosNote: 'AAOS 0° (정상 변이 과신전 −10~0°) · +: 신전 부족, −: 과신전', cdcKey: 'knee_ext', cdcAbs: true,
     measure: 'kneeSag', track: 'min', sign: 1,
+    minMove: 8,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: -4, R: 8 },
     guide: '{side} 무릎을 굽혔다가 최대한 펴 주세요.',
     tip: '굽혔다가 최대한 펴기',
@@ -272,6 +290,7 @@ export const MOTIONS = {
     nameKo: '발목 배측굴곡', nameEn: 'Ankle Dorsiflexion', bilateral: true,
     aaos: [0, 20], aaosNote: 'AAOS 0–20° (비체중부하)', cdcKey: 'ankle_df',
     measure: 'ankleSag', track: 'max', sign: 1,
+    minMove: 8,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 19, R: 15 },
     guide: '{side} 발끝을 위로(몸 쪽으로) 최대한 당겨 올려 주세요. 무릎은 펴 주세요.',
     tip: '발이 안쪽·바깥쪽으로 돌아가지 않게',
@@ -282,6 +301,7 @@ export const MOTIONS = {
     nameKo: '발목 족저굴곡', nameEn: 'Ankle Plantarflexion', bilateral: true,
     aaos: [0, 50], aaosNote: 'AAOS 0–50°', cdcKey: 'ankle_pf',
     measure: 'ankleSag', track: 'max', sign: -1,
+    minMove: 12,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 49, R: 44 },
     guide: '{side} 발끝을 아래로 최대한 내려 주세요.',
     tip: '무릎을 굽히지 않게',
@@ -292,6 +312,7 @@ export const MOTIONS = {
     nameKo: '체간 굴곡', nameEn: 'Trunk Flexion', bilateral: false,
     aaos: [0, 80], aaosNote: 'AAOS 흉요추 굴곡 0–80°', cdcKey: null,
     measure: 'trunkSag', track: 'max', sign: 1,
+    minMove: 15,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 76, R: 76 },
     guide: '무릎을 편 채 상체를 앞으로 천천히 최대한 숙여 주세요.',
     tip: '무릎 신전 유지 · 골반 전방경사 주의',
@@ -302,6 +323,7 @@ export const MOTIONS = {
     nameKo: '체간 신전', nameEn: 'Trunk Extension', bilateral: false,
     aaos: [0, 25], aaosNote: 'AAOS 흉요추 신전 0–25°', cdcKey: null,
     measure: 'trunkSag', track: 'max', sign: -1,
+    minMove: 8,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 23, R: 23 },
     guide: '상체를 뒤로 천천히 최대한 젖혀 주세요. 균형을 잘 잡아 주세요.',
     tip: '무릎 굽힘 없이 · 균형 유지',
@@ -312,6 +334,7 @@ export const MOTIONS = {
     nameKo: '경추 굴곡', nameEn: 'Cervical Flexion', bilateral: false,
     aaos: [0, 45], aaosNote: 'AAOS 경추 굴곡 0–45°', cdcKey: null,
     measure: 'cervicalSag', track: 'max', sign: 1,
+    minMove: 10,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 42, R: 42 },
     guide: '고개를 천천히 앞으로 최대한 숙여 주세요. 턱을 가슴 쪽으로 가깝게.',
     tip: '어깨는 고정 · 목만 움직임',
@@ -322,6 +345,7 @@ export const MOTIONS = {
     nameKo: '경추 신전', nameEn: 'Cervical Extension', bilateral: false,
     aaos: [0, 45], aaosNote: 'AAOS 경추 신전 0–45°', cdcKey: null,
     measure: 'cervicalSag', track: 'max', sign: -1,
+    minMove: 10,     // 유의미한 최소 움직임(°) — 이 각도 이상 실제로 움직여야 측정 시작
     sim: { L: 40, R: 40 },
     guide: '고개를 천천히 뒤로 최대한 젖혀 주세요.',
     tip: '어깨는 고정 · 목만 움직임',

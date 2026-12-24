@@ -58,15 +58,18 @@ export function buildRomRows(assessment, patient, prevAssessment = null) {
   const rows = items.map((it) => {
     const motion = MOTIONS[it.motionId];
     if (!motion) return null;
-    const value = Number(it.value);
-    const st = computeRomStatus(motion, value);
+    const skipped = it.skipped === true || it.value == null || it.value === '';
+    const value = skipped ? null : Number(it.value);
+    const st = skipped
+      ? { status: '건너뜀', deficitDeg: null, excessDeg: null, deficitPct: null, diff: null }
+      : computeRomStatus(motion, value);
     const cdc = getCdcReference(motion, patient);
     let cdcDiff = null;
-    if (cdc && cdc.avg != null) {
+    if (!skipped && cdc && cdc.avg != null) {
       cdcDiff = round1((motion.cdcAbs ? Math.abs(value) : value) - cdc.avg);
     }
     let prevValue = null; let prevDiff = null; let prevDate = null;
-    if (prevAssessment) {
+    if (prevAssessment && !skipped) {
       const p = (prevAssessment.items || []).find((x) => x.motionId === it.motionId && (x.side || null) === (it.side || null));
       if (p && p.value != null) {
         prevValue = Number(p.value);
@@ -78,6 +81,7 @@ export function buildRomRows(assessment, patient, prevAssessment = null) {
       rowId: `${it.motionId}__${it.side || 'N'}`,
       motionId: it.motionId, side: it.side || null, view: it.view || motion.view,
       nameKo: motion.nameKo, nameEn: motion.nameEn,
+      skipped,
       value,
       aaosMin: motion.aaos[0], aaosMax: motion.aaos[1], aaosNote: motion.aaosNote,
       ...st,
@@ -93,7 +97,7 @@ export function buildRomRows(assessment, patient, prevAssessment = null) {
   // 좌우 차이
   const byMotion = new Map();
   for (const r of rows) {
-    if (!r.side) continue;
+    if (!r.side || r.skipped) continue;
     if (!byMotion.has(r.motionId)) byMotion.set(r.motionId, {});
     byMotion.get(r.motionId)[r.side] = r;
   }
@@ -110,11 +114,12 @@ export function buildRomRows(assessment, patient, prevAssessment = null) {
 
 export function summarizeRom(rows) {
   const total = rows.length;
+  const skipped = rows.filter((r) => r.skipped).length;
   const normal = rows.filter((r) => r.status === '정상').length;
   const limited = rows.filter((r) => r.status === '제한').length;
   const increased = rows.filter((r) => r.status === '증가').length;
   const maxSideDiff = rows.reduce((m, r) => (r.sideDiff != null && r.sideDiff > m ? r.sideDiff : m), 0);
-  return { total, normal, limited, increased, maxSideDiff };
+  return { total, skipped, normal, limited, increased, maxSideDiff };
 }
 
 /* ───────────────────────── 균형능력평가 ───────────────────────── */
@@ -321,7 +326,7 @@ export function buildShareSummary(assessment, patient) {
   if (assessment.type === 'rom') {
     const rows = buildRomRows(assessment, patient, null);
     base.rows = rows.map((r) => ({
-      m: r.nameKo, s: r.side || '', val: r.value, max: r.aaosMax, st: r.status, pct: r.deficitPct,
+      m: r.nameKo, s: r.side || '', val: r.skipped ? null : r.value, max: r.aaosMax, st: r.status, pct: r.deficitPct,
     }));
   } else if (assessment.type === 'balance' && assessment.balance) {
     const b = assessment.balance;
