@@ -1,4 +1,4 @@
-# 환자 동작 평가 앱 (Patient Motion Assessment App) — v1.0.0
+# 환자 동작 평가 앱 (Patient Motion Assessment App) — v1.1.0
 
 물리치료사가 본인에게 오는 환자의 **관절가동범위(ROM)** 와 **균형능력**을 카메라로 측정해 상담과 치료 전후 평가에 사용하는 한국어 웹 앱입니다.
 
@@ -127,7 +127,8 @@ python3 -m http.server 8080
 ### 저장
 - **본인용(기본)**: IndexedDB `patient-motion-app` — stores: `patients`, `assessments`, `settings`, `meta`, `snapshots`. (IndexedDB 불가 시 localStorage 폴백)
 - **공유용**: 서버 없이 각자 기기의 브라우저(IndexedDB/localStorage)에만 저장하는 모드 — 자동 동기화 없음, JSON 백업으로 이동. 상단/데이터 패널에서 전환
-- `schemaVersion` (현재 **3**) · `appVersion` (**1.0.0 / Git 태그 v1.0.0**) 은 상단 바와 데이터 패널에 표시
+- `schemaVersion` (현재 **3**) · `appVersion` (**1.1.0 / Git 태그 v1.1.0**) 은 상단 바와 데이터 패널에 표시
+- 상단 바의 버전 칩(`v1.1.0 · schema v3`)을 누르면 **버전 · 업데이트 이력 모달**이 열립니다(데이터 패널의 `버전 이력` 버튼과 같은 내용).
 - 평가 저장 때마다 **자동 백업 스냅샷**(최근 5개 유지) + 마이그레이션·복원 전 스냅샷(`pre-migration`, `pre-import`, `pre-restore`) 보관. 데이터 패널에서 스냅샷 복원 가능
 
 ### 비파괴 마이그레이션 (`js/store.js` → `migrateData`)
@@ -142,19 +143,19 @@ python3 -m http.server 8080
 - JSON 백업 복원(`importBundle`)도 구버전 `schemaVersion`(1·2)을 같은 함수로 마이그레이션 후 병합/전체 교체
 
 ### 롤백 절차 (이전 앱 버전으로 되돌리기)
-1. **릴리스 태그**: 배포 시 `git tag -a v1.0.0 -m "ROM·균형 평가 v1.0.0"` 후 `git push origin v1.0.0`
+1. **릴리스 태그**: 배포 시 `git tag -a v1.1.0 -m "ROM·균형 평가 v1.1.0"` 후 `git push origin v1.1.0`
 2. **롤백**: 이전 태그로 체크아웃 후 재배포
    ```bash
-   git checkout v0.9.0            # 또는: git revert <문제 커밋>
+   git checkout v1.0.0            # 또는: git revert <문제 커밋>   (v1.0.1은 태그 없이 커밋 87a7eb4로 배포)
    # GitHub Pages: Settings → Pages → Branch/Tag 를 이전 태그로 변경하거나 gh-pages 브랜치 되돌리기
    ```
 3. **데이터**: 스키마 마이그레이션은 비파괴적이므로 이전 버전 앱으로 되돌려도 데이터는 그대로 읽힙니다(이전 버전이 모르는 새 필드는 무시). 문제가 있으면 데이터 패널의 **스냅샷 복원** 또는 **JSON 백업 복원**(교체/병합)으로 되돌립니다.
-4. 릴리스 목록은 `js/constants.js` 의 `APP_RELEASES`, 스키마 이력은 `MIGRATIONS` 에 누적 기록.
+4. 릴리스 목록은 `js/constants.js` 의 `APP_RELEASES` 와 `CHANGELOG.md` 에 함께 누적 기록. 새 버전을 낼 때의 절차(버전 상수 → CHANGELOG → README → 태그 → Pages 확인)는 `CHANGELOG.md` 맨 위에 정리되어 있습니다.
 
 ### JSON 백업 형식
 ```json
 {
-  "app": "patient-motion-app", "appVersion": "1.0.0", "schemaVersion": 3,
+  "app": "patient-motion-app", "appVersion": "1.1.0", "schemaVersion": 3,
   "referenceVersion": "2026-12-23", "exportedAt": "2026-12-23T14:30:00.000Z",
   "patients": [ { "id", "name", "employeeId", "birthDate", "sex", "createdAt", "updatedAt" } ],
   "assessments": [ { "id", "patientId", "type": "rom|balance", "createdAt", "views", "items", "pain", "editHistory", "balance" } ],
@@ -222,9 +223,10 @@ patient-motion-app/
 ├─ index.html                 # 화면 마크업 (홈·준비·결과지·측정 뷰어·오버레이)
 ├─ manifest.webmanifest       # PWA 매니페스트 (홈 화면에 추가 · standalone)
 ├─ README.md
-├─ css/styles.css             # 반응형 스타일 + @media print (PDF)
+├─ CHANGELOG.md               # 버전별 변경 이력 · 새 버전 기록 절차
+├─ css/styles.css             # 모던 클리니컬 슬레이트·틸 테마, 반응형 + @media print (PDF)
 ├─ js/
-│  ├─ constants.js            # APP_VERSION 1.0.0, SCHEMA_VERSION 3, MIGRATIONS, 기본 설정
+│  ├─ constants.js            # APP_VERSION 1.1.0, APP_RELEASES(버전 이력), SCHEMA_VERSION 3, MIGRATIONS, 기본 설정
 │  ├─ rom-data.js             # 측정 순서·항목·AAOS/CDC 참고치·안내 문구·태스크 생성
 │  ├─ store.js                # IndexedDB/localStorage, migrateData, 스냅샷, 백업/복원
 │  ├─ pose-engine.js          # One Euro Filter, 3D 각도 계산, 시뮬레이션 포즈, 오버레이, MediaPipe·카메라

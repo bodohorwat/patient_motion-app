@@ -108,9 +108,9 @@ export function csvFilename(assessment, patient) {
 
 const FONT = "'Noto Sans KR', 'Noto Sans CJK KR', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif";
 const COLORS = {
-  ink: '#132026', sub: '#52616b', line: '#d7e0e4', primary: '#0e6f7a', primaryDark: '#0a4b54',
-  bg: '#ffffff', soft: '#f2f7f8', good: '#0f7a4b', warn: '#b45309', bad: '#b91c1c', purple: '#6d28d9',
-  orange: '#d97706', teal: '#0e7490',
+  ink: '#0f172a', sub: '#475569', line: '#e2e8f0', primary: '#0d9488', primaryDark: '#0f766e',
+  bg: '#ffffff', soft: '#f8fafc', good: '#059669', warn: '#d97706', bad: '#dc2626', purple: '#7c3aed',
+  orange: '#d97706', teal: '#2563eb',
 };
 
 function roundRectPath(ctx, x, y, w, h, r = 10) {
@@ -230,7 +230,7 @@ export function renderRomPngCanvas({ assessment, patient, rows }) {
   const rowH = 38;
   const drawHeader = () => {
     roundRectPath(p.ctx, p.pad, p.y, p.contentW, rowH, 8);
-    p.ctx.fillStyle = '#e3eef0'; p.ctx.fill();
+    p.ctx.fillStyle = '#f1f5f9'; p.ctx.fill();
     let x = p.pad;
     p.setFont(14, 700, COLORS.primaryDark);
     for (const c of cols) { p.ctx.fillText(c.label, x + 8, p.y + 25); x += c.w; }
@@ -290,7 +290,7 @@ export function renderBalancePngCanvas({ assessment, patient, balance }) {
 
   // 종합 위험지수 카드
   roundRectPath(p.ctx, p.pad, p.y, 360, 120, 14);
-  p.ctx.fillStyle = '#f1f8f9'; p.ctx.fill();
+  p.ctx.fillStyle = '#f0fdfa'; p.ctx.fill();
   p.ctx.strokeStyle = COLORS.line; p.ctx.stroke();
   p.setFont(15, 600, COLORS.sub);
   p.ctx.fillText('종합 밸런스 위험지수 (높은 발 기준)', p.pad + 20, p.y + 30);
@@ -352,14 +352,14 @@ export function renderBalancePngCanvas({ assessment, patient, balance }) {
   [['오른발', trajR, COLORS.orange], ['왼발', trajL, COLORS.teal]].forEach(([ko, tr, color], i) => {
     const x0 = p.pad + i * (boxW + 60); const y0 = p.y;
     roundRectPath(p.ctx, x0, y0, boxW, boxH, 12);
-    p.ctx.fillStyle = '#fbfdfe'; p.ctx.fill(); p.ctx.strokeStyle = COLORS.line; p.ctx.stroke();
+    p.ctx.fillStyle = '#f8fafc'; p.ctx.fill(); p.ctx.strokeStyle = COLORS.line; p.ctx.stroke();
     p.setFont(14, 700, COLORS.ink);
     p.ctx.fillText(`${ko} 궤적`, x0 + 14, y0 + 24);
     let maxAbs = 5;
     for (const s of tr) maxAbs = Math.max(maxAbs, Math.abs(s[1]), Math.abs(s[2]));
     maxAbs *= 1.15;
     const cx = x0 + boxW / 2; const cy = y0 + boxH / 2 + 12; const scale = (Math.min(boxW, boxH - 30) / 2 - 18) / maxAbs;
-    p.ctx.strokeStyle = '#e3eaec'; p.ctx.lineWidth = 1;
+    p.ctx.strokeStyle = '#e2e8f0'; p.ctx.lineWidth = 1;
     p.ctx.beginPath(); p.ctx.moveTo(x0 + 14, cy); p.ctx.lineTo(x0 + boxW - 14, cy); p.ctx.stroke();
     p.ctx.beginPath(); p.ctx.moveTo(cx, y0 + 34); p.ctx.lineTo(cx, y0 + boxH - 10); p.ctx.stroke();
     p.ctx.fillStyle = 'rgba(0,0,0,0.35)'; p.setFont(11, 400, COLORS.sub);
@@ -381,7 +381,7 @@ export function renderBalancePngCanvas({ assessment, patient, balance }) {
   p.sectionTitle('위험순위 TOP 3');
   for (const t of b.top3 || []) {
     roundRectPath(p.ctx, p.pad, p.y, p.contentW, 52, 10);
-    p.ctx.fillStyle = t.rank === 1 ? '#fdf1e7' : COLORS.soft; p.ctx.fill();
+    p.ctx.fillStyle = t.rank === 1 ? '#fff7ed' : COLORS.soft; p.ctx.fill();
     p.setFont(20, 800, t.rank === 1 ? COLORS.bad : COLORS.warn);
     p.ctx.fillText(`${t.rank}`, p.pad + 16, p.y + 34);
     p.setFont(15, 700, COLORS.ink);
@@ -399,7 +399,7 @@ export function renderBalancePngCanvas({ assessment, patient, balance }) {
   p.sectionTitle('항목별 상세');
   const tcols = [{ w: 340, l: '지표' }, { w: 120, l: '오른발' }, { w: 120, l: '왼발' }, { w: 230, l: '참고 기준' }, { w: 100, l: '오른발 판정' }, { w: 100, l: '왼발 판정' }];
   roundRectPath(p.ctx, p.pad, p.y, p.contentW, 36, 8);
-  p.ctx.fillStyle = '#e3eef0'; p.ctx.fill();
+  p.ctx.fillStyle = '#f1f5f9'; p.ctx.fill();
   { let x = p.pad; p.setFont(13, 700, COLORS.primaryDark); for (const c of tcols) { p.ctx.fillText(c.l, x + 8, p.y + 24); x += c.w; } }
   p.y += 36;
   for (const d of b.detailRows || []) {
@@ -445,8 +445,8 @@ export function renderBalancePngCanvas({ assessment, patient, balance }) {
 
   // 면책
   roundRectPath(p.ctx, p.pad, p.y, p.contentW, 76, 10);
-  p.ctx.fillStyle = '#fff7ed'; p.ctx.fill(); p.ctx.strokeStyle = '#fcd9b6'; p.ctx.stroke();
-  p.setFont(13, 600, '#7c2d12');
+  p.ctx.fillStyle = '#fffbeb'; p.ctx.fill(); p.ctx.strokeStyle = '#fde68a'; p.ctx.stroke();
+  p.setFont(13, 600, '#78350f');
   const dl = wrapLines(p.ctx, '면책: ' + BALANCE_DISCLAIMER, p.contentW - 32);
   dl.slice(0, 3).forEach((ln, i) => p.ctx.fillText(ln, p.pad + 16, p.y + 26 + i * 19));
   p.y += 96;

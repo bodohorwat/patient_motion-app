@@ -1,9 +1,10 @@
 // 환자 동작 평가 앱 — 버전·스키마 상수
 // (이 파일은 빌드 없이 바로 실행되는 ES Module을 전제로 합니다.)
+// 버전을 올릴 때: APP_VERSION · APP_TAG · APP_RELEASES(맨 위) → CHANGELOG.md → README.md → git 태그
 
 export const APP_NAME = '환자 동작 평가';
-export const APP_VERSION = '1.0.0';
-export const APP_TAG = 'v1.0.0';
+export const APP_VERSION = '1.1.0';
+export const APP_TAG = 'v1.1.0';
 export const SCHEMA_VERSION = 3;          // IndexedDB / 백업 JSON 스키마 버전
 export const MIN_SUPPORTED_SCHEMA = 1;    // 복원 시 마이그레이션으로 받아들일 수 있는 최소 버전
 export const REFERENCE_VERSION = '2026-12-23';
@@ -30,9 +31,25 @@ export const MIGRATIONS = [
   },
 ];
 
-// 앱 릴리스(롤백 참고용). Git 태그 기반 롤백 절차는 README.md 참고.
+// 앱 릴리스 이력 — 새 버전을 낼 때마다 여기와 CHANGELOG.md에 함께 누적 기록합니다.
+// (최신 버전이 위에 오도록 정렬 — 버전 이력 모달에서 그대로 렌더링)
+// tag: nil이면 Git 태그 없이 커밋으로만 배포된 중간 패치입니다.
 export const APP_RELEASES = [
-  { version: '1.0.0', tag: 'v1.0.0', date: '2026-12-23', note: 'ROM(앞/옆모습) · 균형능력평가 · 결과지 · 내보내기 · 백업/복원 첫 정식 버전' },
+  {
+    version: '1.1.0', tag: 'v1.1.0', date: '2026-12-24', commit: null,
+    title: 'UI·색상 디자인 업그레이드 · 버전 기록 체계 정비',
+    note: '모던 클리니컬 슬레이트·틸 팔레트, 홈 시작 카드 아이콘·계층 개선, 측정 오버레이 다크 글래스 패널, 결과지 상태 배지 대비 강화, 상단 버전 칩 → 버전·업데이트 이력 모달, CHANGELOG.md 신설. 각도 계산 로직·측정 동작 목록은 변경 없음.',
+  },
+  {
+    version: '1.0.1', tag: null, date: '2026-12-24', commit: '87a7eb4',
+    title: '앞모습 측정 순서 변경',
+    note: '앞모습 측정 순서의 첫 항목을 팔꿈치 운반각으로 변경(어깨 외전·내전은 이후 순서 유지). Git 태그 없이 커밋으로만 배포된 중간 패치.',
+  },
+  {
+    version: '1.0.0', tag: 'v1.0.0', date: '2026-12-24', commit: 'b844216',
+    title: '첫 정식 버전',
+    note: 'ROM(앞/옆모습) · 균형능력평가 · 결과지 · 내보내기 · 백업/복원 첫 정식 버전.',
+  },
 ];
 
 // 저장 모드

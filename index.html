@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="description" content="물리치료사용 카메라 기반 관절가동범위(ROM)·균형능력 평가 앱 — 영상은 저장하지 않고 각도·균형 수치만 기기에 저장합니다.">
-  <meta name="theme-color" content="#0e6f7a">
+  <meta name="theme-color" content="#0d9488">
   <title>환자 동작 평가 — 관절가동범위 · 균형능력</title>
   <link rel="manifest" href="manifest.webmanifest">
   <meta name="mobile-web-app-capable" content="yes">
@@ -12,7 +12,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="환자 동작 평가">
   <link rel="apple-touch-icon" href="assets/icons/apple-touch-icon.png">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230e6f7a'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='white' stroke-width='6'/%3E%3Ccircle cx='32' cy='32' r='5' fill='white'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230d9488'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='white' stroke-width='6'/%3E%3Ccircle cx='32' cy='32' r='5' fill='white'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="css/styles.css">
 </head>
 <body data-screen="home">
@@ -24,7 +24,7 @@
     <div class="logo" aria-hidden="true">◎</div>
     <div class="brand-text">
       <h1>환자 동작 평가</h1>
-      <span id="appVersionBadge" class="ver">v1.0.0 · schema v3</span>
+      <button id="appVersionBadge" class="ver ver-chip" type="button" aria-label="버전 · 업데이트 이력 보기" title="버전 · 업데이트 이력 보기">v1.1.0 · schema v3</button>
     </div>
   </div>
   <div class="top-actions">
@@ -47,17 +47,29 @@
     </div>
 
     <div class="mode-cards">
-      <button id="btnModeRom" class="mode-card" type="button">
-        <span class="mode-num">1번</span>
+      <button id="btnModeRom" class="mode-card rom" type="button">
+        <span class="mode-head">
+          <span class="mode-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h16"/><path d="M4 19L15.5 5.5"/><path d="M11 19a8 8 0 0 0-2.4-5.5"/><circle cx="15.5" cy="5.5" r="1.5" fill="currentColor" stroke="none"/><circle cx="11" cy="19" r="1.5" fill="currentColor" stroke="none"/></svg>
+          </span>
+          <span class="mode-num">1번</span>
+        </span>
         <h2>관절가동범위</h2>
         <p>앞모습 → 옆모습 순서로 관절가동범위(ROM)를 카메라로 측정하고, 좌우 차이·정상 대비·이전 회차 변화를 계산합니다.</p>
         <span class="mode-meta">앞모습 10동작 · 옆모습 14동작 · 좌우 분리 측정</span>
+        <span class="mode-cta" aria-hidden="true">측정 시작 <span class="arrow">→</span></span>
       </button>
       <button id="btnModeBalance" class="mode-card balance" type="button">
-        <span class="mode-num">2번</span>
+        <span class="mode-head">
+          <span class="mode-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="4.8" r="2"/><path d="M12 6.8v6.2l-3.2 6.2"/><path d="M12 13l4.2 2 1.2 4.2"/><path d="M8 10.5h8"/><path d="M5.5 20.5h13"/></svg>
+          </span>
+          <span class="mode-num">2번</span>
+        </span>
         <h2>균형능력평가</h2>
         <p>오른발·왼발 외발서기를 각 10초씩 측정해 무게중심(CoM) 앞뒤·좌우 움직임과 밸런스 위험지수를 산출합니다.</p>
         <span class="mode-meta">외발서기 10초 × 2 · CoM 흔들림 분석 · 위험순위 TOP3</span>
+        <span class="mode-cta" aria-hidden="true">측정 시작 <span class="arrow">→</span></span>
       </button>
     </div>
 

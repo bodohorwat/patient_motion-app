@@ -122,8 +122,49 @@ async function reloadData() {
 }
 
 function renderHeader() {
-  $('#appVersionBadge').textContent = `v${APP_VERSION} · schema v${SCHEMA_VERSION}`;
+  const badge = $('#appVersionBadge');
+  if (badge) {
+    badge.textContent = `v${APP_VERSION} · schema v${SCHEMA_VERSION}`;
+    badge.title = `버전 · 업데이트 이력 보기 (현재 v${APP_VERSION})`;
+  }
   $('#storageModeChip').textContent = STORAGE_MODES[app.settings.storageMode].label;
+}
+
+/* ───────────────────────── 버전 · 업데이트 이력 ───────────────────────── */
+function openVersionModal() {
+  // 최신 날짜 → 최신 버전 순으로 정렬해 렌더링
+  const releases = [...APP_RELEASES].sort((a, b) => {
+    const d = String(b.date || '').localeCompare(String(a.date || ''));
+    return d !== 0 ? d : String(b.version || '').localeCompare(String(a.version || ''), undefined, { numeric: true });
+  });
+  const items = releases.map((r) => {
+    const current = r.version === APP_VERSION;
+    const tag = r.tag
+      ? `<span class="release-tag">${esc(r.tag)}</span>`
+      : '<span class="release-tag none">태그 없음</span>';
+    return `<li class="release-item${current ? ' current' : ''}" data-release-version="${esc(r.version)}">
+        <div class="release-top">
+          <span class="release-ver">v${esc(r.version)}</span>${tag}${current ? '<span class="release-current">현재 버전</span>' : ''}
+          <span class="release-date">${esc(r.date || '-')}</span>
+        </div>
+        ${r.title ? `<div class="release-title">${esc(r.title)}</div>` : ''}
+        <div class="release-note">${esc(r.note || '')}</div>
+        ${r.commit ? `<div class="release-commit">커밋 ${esc(r.commit)}</div>` : ''}
+      </li>`;
+  }).join('');
+  openModal(`<div class="version-modal" id="versionModal">
+      <h3>버전 · 업데이트 이력</h3>
+      <div class="modal-body">
+        <div class="ver-hero">
+          <div><div class="ver-hero-label">현재 앱 버전</div><div class="ver-hero-value">v${esc(APP_VERSION)} <span>(${esc(APP_TAG)})</span></div></div>
+          <div><div class="ver-hero-label">데이터 스키마</div><div class="ver-hero-value">v${SCHEMA_VERSION}</div></div>
+          <div><div class="ver-hero-label">참고 기준표</div><div class="ver-hero-value">${esc(REFERENCE_VERSION)}</div></div>
+        </div>
+        <ol class="release-list">${items}</ol>
+        <p class="muted small" style="margin-top:12px">모든 업데이트는 <b>CHANGELOG.md</b>와 이 목록(<b>js/constants.js</b>의 APP_RELEASES)에 함께 누적 기록합니다.</p>
+      </div>
+      <div class="modal-actions"><button type="button" class="btn primary" data-modal-close>닫기</button></div>
+    </div>`, { wide: true });
 }
 
 function showScreen(name) {
@@ -318,6 +359,7 @@ async function renderDataPanel() {
       <div class="btn-row">
         <button class="btn small-btn" id="btnManualSnapshot" type="button">지금 스냅샷 만들기</button>
         <button class="btn small-btn" id="btnExportAllCsv" type="button">전체 기록 CSV</button>
+        <button class="btn small-btn" id="btnVersionHistory" type="button">버전 이력</button>
       </div>
       <div class="mig-log">비파괴 마이그레이션 기록: ${log.length ? log.map((l) => `v${l.from}→v${l.to} ${esc(l.name)}`).join(' / ') : '없음 (초기 설치 v' + SCHEMA_VERSION + ')'}<br>롤백: 이전 앱 버전은 README의 Git 태그 절차로 되돌릴 수 있고, 데이터는 schemaVersion 마이그레이션 또는 JSON 백업 복원으로 유지됩니다.</div>
     </div>
@@ -350,6 +392,7 @@ async function renderDataPanel() {
     toast('스냅샷을 만들었습니다.', 'ok');
   });
   $('#btnExportAllCsv').addEventListener('click', exportAllCsv);
+  $('#btnVersionHistory')?.addEventListener('click', openVersionModal);
   $('#btnBackupJson').addEventListener('click', exportJsonBackup);
   $('#btnRestoreJson').addEventListener('click', () => $('#inputRestoreJson').click());
   $('#inputRestoreJson').addEventListener('change', async (e) => {
@@ -1576,14 +1619,14 @@ function balanceCompareSvg(b) {
   ];
   const W = 860; const rowH = 54; const top = 34; const barX = 190; const barW = 430;
   let out = `<svg class="balance-chart" viewBox="0 0 ${W} ${top + rows.length * rowH + 8}" role="img" aria-label="좌우 균형 비교 그래프">`;
-  out += `<g font-size="13" font-weight="700"><rect x="560" y="6" width="12" height="12" rx="3" fill="#d97706"/><text x="578" y="17" fill="#132026">오른발</text><rect x="650" y="6" width="12" height="12" rx="3" fill="#0e7490"/><text x="668" y="17" fill="#132026">왼발</text></g>`;
+  out += `<g font-size="13" font-weight="700"><rect x="560" y="6" width="12" height="12" rx="3" fill="#d97706"/><text x="578" y="17" fill="#0f172a">오른발</text><rect x="650" y="6" width="12" height="12" rx="3" fill="#2563eb"/><text x="668" y="17" fill="#0f172a">왼발</text></g>`;
   rows.forEach((row, i) => {
     const y = top + i * rowH;
     const wr = Math.max(2, Math.min(1, row.r / row.max) * barW);
     const wl = Math.max(2, Math.min(1, row.l / row.max) * barW);
-    out += `<text x="10" y="${y + 26}" font-size="14" font-weight="600" fill="#132026">${row.label}</text>`;
-    out += `<rect x="${barX}" y="${y + 8}" width="${wr.toFixed(1)}" height="16" rx="5" fill="#d97706"/><text x="${barX + wr + 8}" y="${y + 21}" font-size="12.5" font-weight="700" fill="#132026">오른발 ${row.fmt(row.r)}</text>`;
-    out += `<rect x="${barX}" y="${y + 28}" width="${wl.toFixed(1)}" height="16" rx="5" fill="#0e7490"/><text x="${barX + wl + 8}" y="${y + 41}" font-size="12.5" font-weight="700" fill="#132026">왼발 ${row.fmt(row.l)}</text>`;
+    out += `<text x="10" y="${y + 26}" font-size="14" font-weight="600" fill="#0f172a">${row.label}</text>`;
+    out += `<rect x="${barX}" y="${y + 8}" width="${wr.toFixed(1)}" height="16" rx="5" fill="#d97706"/><text x="${barX + wr + 8}" y="${y + 21}" font-size="12.5" font-weight="700" fill="#0f172a">오른발 ${row.fmt(row.r)}</text>`;
+    out += `<rect x="${barX}" y="${y + 28}" width="${wl.toFixed(1)}" height="16" rx="5" fill="#2563eb"/><text x="${barX + wl + 8}" y="${y + 41}" font-size="12.5" font-weight="700" fill="#0f172a">왼발 ${row.fmt(row.l)}</text>`;
   });
   out += '</svg>';
   return out;
@@ -1595,7 +1638,7 @@ function balanceResultHtml(R) {
   const tierCls = b.tierKey === 'maintain' ? 'tier-maintain' : b.tierKey === 'caution' ? 'tier-caution' : 'tier-severe';
   const cards = [['오른발', b.right], ['왼발', b.left]].map(([ko, f]) => `<div class="foot-card">
       <h3>${ko} 외발서기</h3>
-      <div class="fc-index">${f.index}<span style="font-size:15px;color:#566670;font-weight:700"> / 100</span></div>
+      <div class="fc-index">${f.index}<span style="font-size:15px;color:#475569;font-weight:700"> / 100</span></div>
       <span class="ic-tier ${f.tierKey === 'maintain' ? 'tier-maintain' : f.tierKey === 'caution' ? 'tier-caution' : 'tier-severe'}">${f.tier} 단계</span>
       <div class="fc-stats">유지 시간 <b>${f.duration.toFixed(1)}초</b> (${f.completionPct}%)<br>
         무게중심 좌우(ML) 범위 <b>${f.mlRange.toFixed(1)} mm</b> · 전후(AP) 범위 <b>${f.apRange.toFixed(1)} mm</b><br>
@@ -1687,16 +1730,16 @@ function drawTrajectoryChart(canvas, traj, color, label) {
   const ctx = canvas.getContext('2d');
   const W = canvas.width; const H = canvas.height;
   ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = '#fbfdfe'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#f8fafc'; ctx.fillRect(0, 0, W, H);
   let maxAbs = 5;
   for (const s of traj || []) maxAbs = Math.max(maxAbs, Math.abs(s[1]), Math.abs(s[2]));
   maxAbs *= 1.18;
   const cx = W / 2; const cy = H / 2; const scale = (Math.min(W, H - 20) / 2 - 24) / maxAbs;
   // 축
-  ctx.strokeStyle = '#e1e9ec'; ctx.lineWidth = 1.5;
+  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 1.5;
   ctx.beginPath(); ctx.moveTo(20, cy); ctx.lineTo(W - 20, cy); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(cx, 14); ctx.lineTo(cx, H - 14); ctx.stroke();
-  ctx.fillStyle = '#6b7b84'; ctx.font = '600 13px "Noto Sans KR", sans-serif';
+  ctx.fillStyle = '#64748b'; ctx.font = '600 13px "Noto Sans KR", sans-serif';
   ctx.fillText('좌우(ML) →', W - 92, cy - 8);
   ctx.fillText('전후(AP) ↑', cx + 8, 26);
   ctx.fillText(`±${maxAbs.toFixed(0)} mm`, W - 84, cy + 20);
@@ -1711,14 +1754,14 @@ function drawTrajectoryChart(canvas, traj, color, label) {
   const last = traj[traj.length - 1];
   ctx.fillStyle = color;
   ctx.beginPath(); ctx.arc(cx + last[1] * scale, cy - last[2] * scale, 4.5, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#132026'; ctx.font = '700 14px "Noto Sans KR", sans-serif';
+  ctx.fillStyle = '#0f172a'; ctx.font = '700 14px "Noto Sans KR", sans-serif';
   ctx.fillText(label || '', 14, 22);
 }
 
 function drawBalanceCharts(R) {
   const traj = R.assessment.balance?.trajectories || {};
   drawTrajectoryChart($('#trajRightChart'), traj.right || [], '#d97706', '오른발');
-  drawTrajectoryChart($('#trajLeftChart'), traj.left || [], '#0e7490', '왼발');
+  drawTrajectoryChart($('#trajLeftChart'), traj.left || [], '#2563eb', '왼발');
 }
 
 function renderResultScreen() {
@@ -2032,6 +2075,7 @@ function bindGlobalEvents() {
     $('#dataPanel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
   $('#btnOpenSettings').addEventListener('click', openSettingsModal);
+  $('#appVersionBadge')?.addEventListener('click', openVersionModal);
   $('#btnSetupBack').addEventListener('click', () => { renderHome(); });
   $('#setupSimToggle').addEventListener('change', async (e) => { await setSetting('simulation', e.target.checked); });
   $('#setupDemoSpeed').addEventListener('change', async (e) => { await setSetting('demoSpeed', Number(e.target.value) || 1); });
@@ -2094,7 +2138,7 @@ Object.assign(app, {
   // 상태·기능
   renderHome, startSetup, startAssessment, openResult, renderResultScreen, openEditModal, applyRowEdit,
   startRemeasure, savePain, abortAssessment, exportResultPdf, exportResultPng, exportResultCsv, exportResultLink,
-  showExportDone, openSettingsModal, settingsHtml, setViewerMini, checkShareHash, showShareView,
+  showExportDone, openSettingsModal, settingsHtml, setViewerMini, checkShareHash, showShareView, openVersionModal,
   startCurrentTask, beginTask, finishSession, handlePoseFrame, drawViewer, buildSimFrame,
   // 계산·검증 유틸
   computeRaw, computeAngle, buildBaselineFromFrames, simulatePose, simulateBalancePose, computeCenterOfMass,
