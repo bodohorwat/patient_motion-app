@@ -131,7 +131,7 @@ export function computeContainRect(cw, ch, vw, vh) {
  */
 export function computeRaw(world, baseline = null, visThreshold = 0.5) {
   const res = {
-    shoulderElev: { L: null, R: null }, shoulderSag: { L: null, R: null }, shoulderHoriz: { L: null, R: null },
+    shoulderElev: { L: null, R: null }, shoulderAbFront: { L: null, R: null }, shoulderSag: { L: null, R: null }, shoulderHoriz: { L: null, R: null },
     carrying: { L: null, R: null }, forearmRot: { L: null, R: null }, shoulderRotElev: { L: null, R: null },
     hipAb: { L: null, R: null }, hipSag: { L: null, R: null }, kneeSag: { L: null, R: null }, ankleAng: { L: null, R: null },
     elbowSag: { L: null, R: null },
@@ -167,6 +167,14 @@ export function computeRaw(world, baseline = null, visThreshold = 0.5) {
     if (ok(S.shoulder) && ok(S.elbow)) {
       const arm = norm(sub(world[S.elbow], world[S.shoulder]));
       res.shoulderElev[side] = Math.acos(clamp(dot(arm, down), -1, 1)) * DEG;
+      // 정면 평면(몸통 좌우-상하)에 투영한 외전각 — 앞뒤 흔들림을 제거한 0° 기준 절대각
+      // 0° = 팔이 몸통 아래, 90° = 옆으로 수평, 180° = 머리 위. 정면 기준이므로 음수가 나오지 않음.
+      const armF = sub(arm, mul(forward, dot(arm, forward)));
+      const fLen = len(armF);
+      if (fLen > 0.15) {
+        const uF = mul(armF, 1 / fLen);
+        res.shoulderAbFront[side] = Math.acos(clamp(dot(uF, down), -1, 1)) * DEG;
+      }
       res.shoulderSag[side] = Math.atan2(dot(arm, forward), dot(arm, down)) * DEG;
       const armH = sub(arm, mul(down, dot(arm, down)));
       const hLen = len(armH);
@@ -234,13 +242,29 @@ export function computeRaw(world, baseline = null, visThreshold = 0.5) {
 
 const BASE_SCALARS = ['shoulderElev', 'shoulderSag', 'hipAb', 'hipSag', 'kneeSag', 'elbowSag', 'ankleAng'];
 
-/** 준비 자세 프레임들(월드 랜드마크 배열)로 기준 축·기준 각도(평균)를 만든다 */
+/**
+ * 준비 자세 프레임들(월드 랜드마크 배열)로 기준 축·기준 각도(평균)를 만든다.
+ * visibility 0.5 이상인 프레임(어깨·골반 4점)과 관절점만 평균에 사용하고,
+ * 모든 프레임이 저신뢰일 때만 기존 방식(전체 프레임·임계값 0)으로 폴백한다.
+ */
 export function buildBaselineFromFrames(worldFrames) {
   if (!worldFrames || !worldFrames.length) return null;
+  const VIS_T = 0.5;
+  const isFrameValid = (w) => !!w && w.length >= 33 && [11, 12, 23, 24].every((i) => (w[i]?.visibility ?? 1) >= VIS_T);
+  let frames = worldFrames.filter(isFrameValid);
+  let visThreshold = VIS_T;
+  let usedFallback = false;
+  if (!frames.length) {
+    // 모든 프레임이 저신뢰일 때 기존 폴백 유지
+    frames = worldFrames.filter((w) => !!w && w.length >= 33);
+    visThreshold = 0;
+    usedFallback = true;
+    if (!frames.length) return null;
+  }
   let up = { x: 0, y: 0, z: 0 };
   let lat = { x: 0, y: 0, z: 0 };
   let fwd = { x: 0, y: 0, z: 0 };
-  for (const w of worldFrames) {
+  for (const w of frames) {
     const mH = mid(w[23], w[24]);
     const mS = mid(w[11], w[12]);
     const u = norm(sub(mS, mH));
@@ -251,13 +275,16 @@ export function buildBaselineFromFrames(worldFrames) {
   }
   up = norm(up); lat = norm(lat); fwd = norm(fwd);
   const axes = { up, lateral: lat, forward: fwd };
-  const raws = worldFrames.map((w) => computeRaw(w, axes, 0));
+  const raws = frames.map((w) => computeRaw(w, axes, visThreshold));
   const avg = (getter) => {
     const vals = raws.map(getter).filter((v) => v != null && Number.isFinite(v));
     if (!vals.length) return 0;
     return vals.reduce((a, b) => a + b, 0) / vals.length;
   };
-  const baseline = { ...axes, frames: worldFrames.length, createdAt: new Date().toISOString() };
+  const baseline = {
+    ...axes, frames: frames.length, totalFrames: worldFrames.length,
+    visThreshold, fallback: usedFallback, createdAt: new Date().toISOString(),
+  };
   for (const key of BASE_SCALARS) {
     baseline[key] = { L: avg((r) => r[key]?.L), R: avg((r) => r[key]?.R) };
   }
@@ -278,8 +305,16 @@ export function computeAngle(motion, side, raw, baseline) {
     return r - bb;
   };
   switch (motion.id) {
-    case 'shoulder_abduction':
-    case 'shoulder_flexion': return subb('shoulderElev');
+    case 'shoulder_abduction': {
+      // baseline 단순 차감 금지 — 0° 기준 절대각(정면 평면 투영)을 0°~180°로 보정해 사용
+      const v = raw.shoulderAbFront?.[s] ?? raw.shoulderElev?.[s];
+      return v == null ? null : clamp(v, 0, 180);
+    }
+    case 'shoulder_flexion': {
+      // baseline 단순 차감 금지 — 0° 기준 절대각을 0°~180°로 보정해 사용
+      const v = raw.shoulderElev?.[s];
+      return v == null ? null : clamp(v, 0, 180);
+    }
     case 'shoulder_extension': { const v = subb('shoulderSag'); return v == null ? null : -v; }
     case 'shoulder_adduction': return raw.shoulderHoriz?.[s] ?? null;
     case 'elbow_carrying_angle': return raw.carrying?.[s] ?? null;
@@ -416,10 +451,11 @@ export function simulatePose(view, motionId, side, param = 0) {
   setArm('R', readyArm('R'), readyArm('R'));
 
   if (motionId === 'shoulder_abduction') {
-    const d = unit(comb(DOWN, cs(SIM_ARM0 + param), OUT, sn(SIM_ARM0 + param)));
+    // 외전·굴곡은 0° 기준 절대각(computeAngle 과 동일) — 준비 자세 각(SIM_ARM0)을 더하지 않음
+    const d = unit(comb(DOWN, cs(param), OUT, sn(param)));
     setArm(sideKey, d, d);
   } else if (motionId === 'shoulder_flexion') {
-    const d = unit(comb(DOWN, cs(SIM_ARM0 + param), FWD, sn(SIM_ARM0 + param)));
+    const d = unit(comb(DOWN, cs(param), FWD, sn(param)));
     setArm(sideKey, d, d);
   } else if (motionId === 'shoulder_extension') {
     const d = unit(comb(DOWN, cs(param), FWD, -sn(param)));

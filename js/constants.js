@@ -3,8 +3,8 @@
 // 버전을 올릴 때: APP_VERSION · APP_TAG · APP_RELEASES(맨 위) → CHANGELOG.md → README.md → git 태그
 
 export const APP_NAME = '환자 동작 평가';
-export const APP_VERSION = '1.1.0';
-export const APP_TAG = 'v1.1.0';
+export const APP_VERSION = '1.2.0';
+export const APP_TAG = 'v1.2.0';
 export const SCHEMA_VERSION = 3;          // IndexedDB / 백업 JSON 스키마 버전
 export const MIN_SUPPORTED_SCHEMA = 1;    // 복원 시 마이그레이션으로 받아들일 수 있는 최소 버전
 export const REFERENCE_VERSION = '2026-12-23';
@@ -35,6 +35,11 @@ export const MIGRATIONS = [
 // (최신 버전이 위에 오도록 정렬 — 버전 이력 모달에서 그대로 렌더링)
 // tag: nil이면 Git 태그 없이 커밋으로만 배포된 중간 패치입니다.
 export const APP_RELEASES = [
+  {
+    version: '1.2.0', tag: 'v1.2.0', date: '2026-12-24', commit: null,
+    title: '연속 자동 측정 · ← 이전 재측정 · 어깨 외전 각도 버그 수정 · 원격 셔터',
+    note: '캡처 후 약 1초 뒤 다음 동작을 자동으로 시작하는 연속 자동 측정(설정에서 끄기 가능), 측정 화면 하단 ← 이전 버튼(직전 항목 재측정), 어깨 외전·굴곡의 기준값 단순 차감 제거(0° 기준 절대각·정면 평면 투영, 0~180° 보정), 기준 자세 저신뢰 프레임 제외 및 5프레임 중앙값 스파이크 완화, Enter·Space 등 블루투스 리모컨/키보드 셔터 입력.',
+  },
   {
     version: '1.1.0', tag: 'v1.1.0', date: '2026-12-24', commit: null,
     title: 'UI·색상 디자인 업그레이드 · 버전 기록 체계 정비',
@@ -75,6 +80,7 @@ export const DEFAULT_SETTINGS = {
   simulation: false,       // 시뮬레이션(데모) 모드 — 기본은 실제 카메라
   demoSpeed: 1,            // 데모 모드 진행 속도 배수
   demoAutoStart: true,     // 데모 모드에서 '시작' 자동 진행
+  autoAdvanceMeasure: true, // 캡처 후 다음 동작 자동 측정 시작 (연속 자동 측정, 기본 ON)
   storageMode: 'owner',    // 'owner' | 'share'
   visibilityThreshold: 0.5, // 신뢰도(visibility) 이 값 미만은 빨간 빈 점 + 각도 계산 제외
   showSkeleton: true,

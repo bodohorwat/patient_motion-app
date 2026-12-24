@@ -507,24 +507,42 @@ table.result-table { width: 100%; border-collapse: collapse; font-size: 14px; mi
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); white-space: nowrap;
 }
 
-.start-btn {
+.assess-controls {
   position: absolute; left: 50%; bottom: max(18px, env(safe-area-inset-bottom)); transform: translateX(-50%);
-  z-index: 8; display: inline-flex; align-items: center; justify-content: center;
+  z-index: 8; display: flex; align-items: center; justify-content: center; gap: 12px; max-width: calc(100% - 24px);
+}
+.start-btn {
+  display: inline-flex; align-items: center; justify-content: center;
   min-height: 48px; height: 48px; padding: 0 40px;
   border: 1px solid rgba(94, 234, 212, 0.55); background: linear-gradient(180deg, var(--primary-dark) 0%, var(--primary-darker) 100%); color: #fff;
-  border-radius: 999px; font-size: 16px; font-weight: 800; letter-spacing: 0.06em;
+  border-radius: 999px; font-size: 16px; font-weight: 800; letter-spacing: 0.06em; white-space: nowrap;
   box-shadow: 0 8px 24px rgba(13, 148, 136, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.18);
   backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
   transition: background .15s, box-shadow .15s, transform .05s;
 }
 .start-btn:hover { background: var(--primary-darker); box-shadow: 0 10px 28px rgba(13, 148, 136, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.18); }
-.start-btn:active { transform: translateX(-50%) translateY(1px); }
+.start-btn:active { transform: translateY(1px); }
 .start-btn:disabled { background: rgba(71, 85, 105, 0.85); border-color: rgba(255,255,255,0.16); box-shadow: none; cursor: default; }
+.prev-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 48px; height: 48px; padding: 0 22px;
+  border: 1px solid rgba(226, 232, 240, 0.42); background: rgba(15, 23, 42, 0.72); color: #f1f5f9;
+  border-radius: 999px; font-size: 15px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  transition: background .15s, border-color .15s, transform .05s;
+}
+.prev-btn:hover { background: rgba(30, 41, 59, 0.92); border-color: rgba(94, 234, 212, 0.65); }
+.prev-btn:active { transform: translateY(1px); }
+.prev-btn:disabled { opacity: 0.42; cursor: default; box-shadow: none; }
+.prev-btn[hidden] { display: none; }
 .viewer.mini .guide-title { font-size: 14px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .viewer.mini .guide-text, .viewer.mini .guide-tip, .viewer.mini .guide-sub, .viewer.mini .guide-status, .viewer.mini .guide-live, .viewer.mini .guide-step { display: none; }
 .viewer.mini .guide-overlay { top: auto; bottom: 34px; max-height: 26px; padding: 0; background: transparent; border: none; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; text-shadow: 0 2px 8px rgba(0,0,0,0.9); }
 .viewer.mini .hud-badge:not(#hudSimBadge) { display: none; }
-.viewer.mini .start-btn { height: 28px; min-height: 28px; padding: 0 20px; font-size: 13px; bottom: 8px; }
+.viewer.mini .assess-controls { bottom: 8px; gap: 6px; }
+.viewer.mini .start-btn { height: 28px; min-height: 28px; padding: 0 16px; font-size: 12px; }
+.viewer.mini .prev-btn { height: 28px; min-height: 28px; padding: 0 10px; font-size: 11px; }
 .viewer.mini .hud-model { display: none; }
 .viewer.mini .viewer-top { padding: 6px 8px; }
 .viewer.mini .icon-btn { padding: 4px 8px; font-size: 12px; }
@@ -656,7 +674,9 @@ table.result-table { width: 100%; border-collapse: collapse; font-size: 14px; mi
   .guide-tip { font-size: 13px; }
   .guide-live { padding: 6px 16px; }
   .guide-status { font-size: 15px; }
-  .start-btn { height: 48px; min-height: 48px; padding: 0 30px; font-size: 15px; bottom: 14px; }
+  .assess-controls { bottom: max(14px, env(safe-area-inset-bottom)); gap: 8px; }
+  .start-btn { height: 48px; min-height: 48px; padding: 0 26px; font-size: 15px; }
+  .prev-btn { height: 48px; min-height: 48px; padding: 0 16px; font-size: 14px; }
   .countdown { top: 60%; font-size: 68px; }
   .countdown.start { font-size: 56px; }
   .result-actions { padding: 10px; gap: 8px; }

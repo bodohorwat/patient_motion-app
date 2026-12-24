@@ -50,6 +50,8 @@ const viewerState = {
 app.viewer = viewerState;
 
 const HOLD_MS = 1000;
+const AUTO_ADVANCE_MS = 1000;   // 캡처 후 확인 대기(약 1초) 뒤 다음 동작 자동 진행
+const ROM_MEDIAN_WINDOW = 5;    // 단일 프레임 스파이크 완화용 최근 프레임 수
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -519,8 +521,10 @@ function settingsHtml(prefix) {
     <div class="set-row"><label class="set-label">좌우 반전</label><input type="checkbox" data-setting="mirror" ${s.mirror ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">음성 안내 (한국어 TTS)</label><input type="checkbox" data-setting="voice" ${s.voice ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">시뮬레이션(데모) 모드</label><input type="checkbox" data-setting="simulation" ${s.simulation ? 'checked' : ''}></div>
+    <div class="set-row"><label class="set-label">캡처 후 다음 동작 자동 측정 시작</label><input type="checkbox" data-setting="autoAdvanceMeasure" ${s.autoAdvanceMeasure ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">저장 모드</label>
       <select data-setting="storageMode"><option value="owner" ${s.storageMode === 'owner' ? 'selected' : ''}>본인용 (IndexedDB + 스냅샷)</option><option value="share" ${s.storageMode === 'share' ? 'selected' : ''}>공유용 (이 기기 브라우저에만)</option></select></div>
+    <div class="set-note">블루투스 리모컨 / 키보드 셔터: PC(키보드)·안드로이드에서는 측정 화면에서 <b>Enter · Space</b>(키보드형 블루투스 리모컨 포함)로 ‘시작’을 누를 수 있습니다. iPhone Safari는 OS 제약으로 볼륨 셔터 리모컨을 지원하지 않습니다.</div>
     <div class="set-note">신뢰도(visibility) &lt; ${s.visibilityThreshold} 관절점은 빨간 빈 점으로 표시하고 각도 계산에서 제외 · 좌표 스무딩 One Euro Filter · 3D 월드 랜드마크 각도 계산 · 영상은 저장하지 않습니다.</div>`;
 }
 
@@ -675,6 +679,8 @@ function stopViewerLoop() {
   if (viewerState.rafId) cancelAnimationFrame(viewerState.rafId);
   viewerState.rafId = 0;
   clearTimeout(app._autoStartTimer);
+  clearTimeout(app._autoArmTimer);
+  clearTimeout(app._advanceTimer);
   stopStream(viewerState.stream); viewerState.stream = null;
   const v = $('#video');
   try { v.srcObject = null; } catch { /* noop */ }
@@ -966,6 +972,119 @@ function setStartButton(label, disabled) {
   b.disabled = !!disabled;
 }
 
+/* ── ← 이전 재측정 · 자동 연속 측정 · 원격 셔터 도우미 ── */
+function lastRecordedInView(s) {
+  const t = s?.tasks?.[s.taskIndex];
+  if (!t) return null;
+  for (let i = s.results.length - 1; i >= 0; i--) {
+    if (s.results[i].view === t.view) return s.results[i];
+  }
+  return null;
+}
+
+function findTargetPos(s, motionId, side) {
+  for (let ti = 0; ti < s.tasks.length; ti++) {
+    const targets = s.tasks[ti].targets || [];
+    for (let gi = 0; gi < targets.length; gi++) {
+      if (targets[gi].motionId === motionId && (targets[gi].side || null) === (side || null)) return { taskIndex: ti, targetIndex: gi };
+    }
+  }
+  return null;
+}
+
+function updatePrevButton() {
+  const btn = $('#btnPrevMotion');
+  if (!btn) return;
+  const s = app.session;
+  if (!s || s.type !== 'rom') { btn.disabled = true; btn.hidden = !!s; btn.title = ''; return; }
+  btn.hidden = false;
+  const t = s.tasks[s.taskIndex];
+  const phaseOk = !!s.phase && !['idle', 'calibrating', 'done'].includes(s.phase);
+  const last = phaseOk ? lastRecordedInView(s) : null;
+  const can = !!t && !!last;
+  btn.disabled = !can;
+  if (can) {
+    const m = MOTIONS[last.motionId];
+    const label = `${m?.nameKo || last.motionId}${last.side ? ` · ${SIDE_KO[last.side]}` : ''}`;
+    btn.title = `이전 항목 재측정 — ${label} (기존 ${last.value}°)`;
+  } else {
+    btn.title = '이전 항목 재측정 (첫 항목에서는 사용할 수 없습니다)';
+  }
+}
+
+function previousRomTarget() {
+  const s = app.session;
+  if (!s || s.type !== 'rom') return;
+  if (['idle', 'calibrating', 'done'].includes(s.phase)) return;
+  const last = lastRecordedInView(s);
+  if (!last) return;
+  const pos = findTargetPos(s, last.motionId, last.side);
+  if (!pos) return;
+  clearTimeout(app._advanceTimer); clearTimeout(app._autoArmTimer); clearTimeout(app._autoStartTimer);
+  // 같은 motionId+side 의 마지막 저장값 제거(덮어쓰기 준비)
+  for (let i = s.results.length - 1; i >= 0; i--) {
+    if (s.results[i].motionId === last.motionId && (s.results[i].side || null) === (last.side || null)) { s.results.splice(i, 1); break; }
+  }
+  const motion = MOTIONS[last.motionId];
+  const label = `${motion?.nameKo || last.motionId}${last.side ? ` · ${SIDE_KO[last.side]}` : ''}`;
+  s.taskIndex = pos.taskIndex; s.targetIndex = pos.targetIndex;
+  s.autoChain = false;
+  s.reMeasureNotice = `이전 항목 재측정 — ${label} (기존 ${last.value}°)`;
+  if (app.settings.autoAdvanceMeasure) s.userStartedMeasure = true;
+  app.audio.beep(880, 0.08);
+  toast(`이전 항목 재측정 — ${label}`, '', 2200);
+  beginTask();
+}
+
+function peekNextTarget(s, t) {
+  if (s.targetIndex + 1 < t.targets.length) return { task: t, target: t.targets[s.targetIndex + 1] };
+  const nt = s.tasks[s.taskIndex + 1];
+  if (!nt) return null;
+  return { task: nt, target: nt.targets?.[0] || null };
+}
+
+function shouldAutoArm(s, t) {
+  if (!app.settings.autoAdvanceMeasure) return false;
+  if (!t || t.kind !== 'measure') return false;
+  return !!(s.autoChain || s.userStartedMeasure);
+}
+
+function medianOfWindow(vals) {
+  const a = vals.slice().sort((x, y) => x - y);
+  const mid = Math.floor(a.length / 2);
+  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+}
+
+/** 단일 프레임 스파이크 완화 — 최근 5프레임 중앙값 (최대값 정확도는 유지) */
+function smoothRomValue(s, rawValue) {
+  if (rawValue == null || !Number.isFinite(rawValue)) return null;
+  if (!Array.isArray(s.valueWindow)) s.valueWindow = [];
+  s.valueWindow.push(rawValue);
+  if (s.valueWindow.length > ROM_MEDIAN_WINDOW) s.valueWindow.shift();
+  return medianOfWindow(s.valueWindow);
+}
+
+const SHUTTER_KEYS = ['Enter', 'Space', ' ', 'AudioVolumeUp', 'VolumeUp', 'MediaTrackNext'];
+/** 블루투스 리모컨·키보드 셔터 — 측정 화면에서 현재 상태가 ‘안내(guide)’이면 시작을 누른 것과 같게 동작 */
+function handleShutterKey(e) {
+  const s = app.session;
+  if (!s) return;
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if (!SHUTTER_KEYS.includes(e.key)) return;
+  const tgt = e.target;
+  if (tgt?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+  if (document.querySelector('#modalRoot .modal-backdrop')) return;
+  const overlay = $('#settingsOverlay');
+  if (overlay && !overlay.classList.contains('hidden')) return;
+  if ($('#assessScreen')?.classList.contains('hidden')) return;
+  const btnTarget = tgt?.closest?.('button, a, [role="button"]');
+  if (btnTarget && btnTarget.id !== 'btnStartMotion' && btnTarget.id !== 'btnPrevMotion') return;
+  if (s.phase !== 'guide') return;
+  e.preventDefault();
+  app.audio.unlock();
+  startCurrentTask('remote');
+}
+
 /* ════════════════════════ ROM 세션 ════════════════════════ */
 
 function startAssessment() {
@@ -978,6 +1097,7 @@ function startAssessment() {
       tasks: buildTasks(s.views), taskIndex: 0, targetIndex: 0,
       results: [], baselines: {}, phase: 'idle', phaseStart: 0, startedAt: nowIso(),
       currentValue: null, calibFrames: [], startValue: null, extreme: null, lastImprove: 0, trackingStartAt: 0,
+      valueWindow: [], userStartedMeasure: false, autoChain: false, reMeasureNotice: null,
     };
   } else {
     app.session = {
@@ -1029,20 +1149,37 @@ function beginTask() {
   const s = app.session;
   const t = s.tasks[s.taskIndex];
   if (!t) return;
+  clearTimeout(app._autoStartTimer);
+  clearTimeout(app._autoArmTimer);
   s.phase = 'guide'; s.phaseStart = performance.now();
-  s.startValue = null; s.extreme = null; s.currentValue = null;
+  s.startValue = null; s.extreme = null; s.currentValue = null; s.valueWindow = [];
   setStartButton('시작', false);
   hideRecordedToast(); hideCountdown();
   renderGuide();
   renderSessionPanel();
   if (t.kind === 'calibrate') {
+    // 뷰 전환·기준 자세 등록 단계 — 자동 연속 측정을 멈추고 안내 후 대기
+    s.userStartedMeasure = false;
+    s.autoChain = false;
+    s.reMeasureNotice = null;
     app.audio.speak(t.guide);
-  } else {
-    const tg = t.targets[s.targetIndex];
-    const m = MOTIONS[tg.motionId];
-    app.audio.speak(speakTextFor(t, m, tg.side));
+    setGuideStatus('안내를 듣고 준비되면 아래 ‘시작’을 누르세요.');
+    updatePrevButton();
+    if (app.settings.simulation && app.settings.demoAutoStart) scheduleAutoStart();
+    return;
   }
-  setGuideStatus('안내를 듣고 준비되면 아래 ‘시작’을 누르세요.');
+  const tg = t.targets[s.targetIndex];
+  const m = MOTIONS[tg.motionId];
+  if (shouldAutoArm(s, t)) {
+    // 이전 동작이 자동 완료로 넘어왔거나 이미 세션에서 ‘시작’을 눌렀으면 안내 직후 자동으로 armed 진입
+    setGuideStatus(s.reMeasureNotice || '다음 동작을 자동으로 시작합니다', 'ok');
+    updatePrevButton();
+    startCurrentTask('auto');
+    return;
+  }
+  app.audio.speak(speakTextFor(t, m, tg.side));
+  setGuideStatus(s.reMeasureNotice || '안내를 듣고 준비되면 아래 ‘시작’을 누르세요.');
+  updatePrevButton();
   if (app.settings.simulation && app.settings.demoAutoStart) scheduleAutoStart();
 }
 
@@ -1090,7 +1227,7 @@ function renderGuide() {
   }
 }
 
-function startCurrentTask() {
+function startCurrentTask(source = 'user') {
   const s = app.session;
   if (!s) return;
   app.audio.unlock();
@@ -1098,22 +1235,35 @@ function startCurrentTask() {
   const t = s.tasks[s.taskIndex];
   if (!t || s.phase !== 'guide') return;
   clearTimeout(app._autoStartTimer);
+  clearTimeout(app._autoArmTimer);
   if (t.kind === 'calibrate') {
     s.phase = 'calibrating'; s.phaseStart = performance.now(); s.calibFrames = [];
+    // 이전 뷰·동작 자세의 스무딩 잔상이 기준 자세 평균을 오염시키지 않도록 필터 초기화
+    viewerState.filter.reset();
     app.audio.speak('기준 자세를 등록합니다. 그 자세 그대로 서 계세요.');
     setGuideStatus('기준 자세를 등록하는 중… 잠시 그대로 서 주세요.', 'ok');
     setStartButton('등록 중…', true);
     showBigNotice('기준 자세', 800, false);
   } else {
+    s.userStartedMeasure = true;
+    s.autoChain = false;
     const tg = t.targets[s.targetIndex];
     const m = MOTIONS[tg.motionId];
-    s.phase = 'armed'; s.phaseStart = performance.now(); s.startValue = null; s.extreme = null;
-    app.audio.speak('시작');
+    s.phase = 'armed'; s.phaseStart = performance.now(); s.startValue = null; s.extreme = null; s.valueWindow = [];
+    // 직전 동작 자세의 스무딩 잔상이 새 동작 시작값(startValue)을 오염시키지 않도록 필터 초기화
+    viewerState.filter.reset();
+    if (source === 'auto') {
+      const label = `${tg.side ? `${SIDE_KO[tg.side]} ` : ''}${m.nameKo}`;
+      app.audio.speak(`${label}. 시작`);
+    } else {
+      app.audio.speak('시작');
+    }
     app.lastAnnouncement = { text: '시작', at: Date.now() };
     showBigNotice('시작!', 900, true);
-    setGuideStatus('움직임을 감지하고 있습니다…', '');
+    setGuideStatus(s.reMeasureNotice ? `${s.reMeasureNotice} · 움직임을 감지하고 있습니다…` : '움직임을 감지하고 있습니다…', s.reMeasureNotice ? 'ok' : '');
     setStartButton('측정 중…', true);
   }
+  updatePrevButton();
 }
 
 function handlePoseFrame(now, fr) {
@@ -1133,9 +1283,11 @@ function handlePoseFrame(now, fr) {
     const motion = MOTIONS[target.motionId];
     const baseline = s.baselines[t.view] || null;
     const raw = computeRaw(fr.world, baseline, app.settings.visibilityThreshold);
-    const value = computeAngle(motion, target.side, raw, baseline);
+    const rawValue = computeAngle(motion, target.side, raw, baseline);
+    const value = smoothRomValue(s, rawValue);
     s.currentValue = value;
     s.lastRaw = raw;
+    s.lastRawValue = rawValue;
     const live = $('#liveAngle');
     if (live) live.textContent = value == null ? '—' : `${Math.round(value)}°`;
     processRomValue(now, value, motion, target, s, t);
@@ -1165,7 +1317,8 @@ function finishCalibration(now) {
   setStartButton('등록 완료', true);
   renderSessionPanel();
   const token = app.sessionToken;
-  setTimeout(() => {
+  clearTimeout(app._advanceTimer);
+  app._advanceTimer = setTimeout(() => {
     if (app.session !== s || app.sessionToken !== token) return;
     s.taskIndex += 1; s.targetIndex = 0;
     if (s.taskIndex >= s.tasks.length) finishSession(); else beginTask();
@@ -1176,8 +1329,10 @@ function processRomValue(now, value, motion, target, s, t) {
   if (s.phase === 'armed') {
     if (now - s.phaseStart > 25000) {
       s.phase = 'guide';
+      s.valueWindow = [];
       setGuideStatus('움직임이 감지되지 않았습니다. 자세를 확인한 뒤 다시 ‘시작’을 눌러 주세요.', 'warn');
       setStartButton('시작', false);
+      updatePrevButton();
       if (app.settings.simulation && app.settings.demoAutoStart) scheduleAutoStart();
       return;
     }
@@ -1213,19 +1368,25 @@ function recordRomValue(now, motion, target, t, s) {
   const rounded = Math.round(s.extreme);
   s.results.push({ motionId: target.motionId, side: target.side || null, view: t.view, value: rounded, recordedAt: nowIso() });
   s.phase = 'recorded'; s.phaseStart = now;
+  s.reMeasureNotice = null;
   app.audio.shutter();
   app.audio.flash('#ffffff', 420);
   const label = `${motion.nameKo}${target.side ? ` · ${SIDE_KO[target.side]}` : ''}`;
   showRecordedToast(`기록 ${label} — ${rounded}°`);
-  setGuideStatus(`기록되었습니다: ${rounded}°`, 'ok');
+  const nextInfo = peekNextTarget(s, t);
+  const autoNext = !!app.settings.autoAdvanceMeasure && !!nextInfo && nextInfo.task?.kind === 'measure';
+  s.autoChain = autoNext;
+  setGuideStatus(`기록되었습니다: ${rounded}°${autoNext ? ' · 잠시 후 다음 동작을 자동으로 시작합니다' : ''}`, 'ok');
+  if (autoNext) app.audio.speak('기록 완료');
   setStartButton('기록 완료', true);
   const live = $('#liveAngle'); if (live) live.textContent = `${rounded}°`;
   renderSessionPanel();
   const token = app.sessionToken;
-  setTimeout(() => {
+  clearTimeout(app._advanceTimer);
+  app._advanceTimer = setTimeout(() => {
     if (app.session !== s || app.sessionToken !== token) return;
     advanceTarget();
-  }, 650);
+  }, autoNext ? AUTO_ADVANCE_MS : 650);
 }
 
 function advanceTarget() {
@@ -1403,6 +1564,7 @@ function renderSessionPanel() {
       <p class="sp-note">뷰어가 최소화되었습니다. 우측 하단 뷰어의 ‘▴ 전체화면’을 누르면 다시 크게 볼 수 있습니다.</p>
       <ol class="task-list">${rows}</ol>`;
   }
+  updatePrevButton();
 }
 
 /* ════════════════════════ 세션 종료 · 저장 ════════════════════════ */
@@ -1475,9 +1637,12 @@ async function abortAssessment(skipConfirm = false) {
   const doAbort = () => {
     app.sessionToken = (app.sessionToken || 0) + 1;
     clearTimeout(app._autoStartTimer);
+    clearTimeout(app._autoArmTimer);
+    clearTimeout(app._advanceTimer);
     app.session = null;
     stopViewerLoop();
     closeAssessScreen();
+    updatePrevButton();
     app.audio.stopSpeech();
     if (app.result?.assessment) { showScreen('result'); renderResultScreen(); } else { showScreen(app.setup ? 'setup' : 'home'); }
   };
@@ -1924,6 +2089,7 @@ async function startRemeasure() {
     type: 'rom', mode: 'remeasure', patientId: R.assessment.patientId, views: viewsNeeded,
     tasks, taskIndex: 0, targetIndex: 0, results: [], baselines: {}, phase: 'idle', phaseStart: 0,
     startedAt: nowIso(), currentValue: null, calibFrames: [], startValue: null, extreme: null, lastImprove: 0, trackingStartAt: 0,
+    valueWindow: [], userStartedMeasure: false, autoChain: false, reMeasureNotice: null,
   };
   app.audio.unlock();
   await enterAssessScreenAndStart();
@@ -2083,6 +2249,7 @@ function bindGlobalEvents() {
 
   // 뷰어
   $('#btnStartMotion').addEventListener('click', () => { app.audio.unlock(); startCurrentTask(); });
+  $('#btnPrevMotion')?.addEventListener('click', () => { app.audio.unlock(); previousRomTarget(); });
   $('#btnViewerSize').addEventListener('click', () => setViewerMini(!$('#viewer').classList.contains('mini')));
   $('#btnViewerSettings').addEventListener('click', async () => {
     const panel = $('#settingsOverlay');
@@ -2108,6 +2275,7 @@ function bindGlobalEvents() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { toggleExportMenu(false); $('#settingsOverlay').classList.add('hidden'); }
   });
+  document.addEventListener('keydown', handleShutterKey);
   window.addEventListener('hashchange', () => { if (location.hash.startsWith('#share=')) checkShareHash(); });
 }
 
@@ -2140,6 +2308,7 @@ Object.assign(app, {
   startRemeasure, savePain, abortAssessment, exportResultPdf, exportResultPng, exportResultCsv, exportResultLink,
   showExportDone, openSettingsModal, settingsHtml, setViewerMini, checkShareHash, showShareView, openVersionModal,
   startCurrentTask, beginTask, finishSession, handlePoseFrame, drawViewer, buildSimFrame,
+  previousRomTarget, updatePrevButton, handleShutterKey, smoothRomValue, lastRecordedInView,
   // 계산·검증 유틸
   computeRaw, computeAngle, buildBaselineFromFrames, simulatePose, simulateBalancePose, computeCenterOfMass,
   buildRomRows, buildBalanceResult, computeFootMetrics, buildShareSummary, computeContainRect,

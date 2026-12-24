@@ -24,7 +24,7 @@
     <div class="logo" aria-hidden="true">◎</div>
     <div class="brand-text">
       <h1>환자 동작 평가</h1>
-      <button id="appVersionBadge" class="ver ver-chip" type="button" aria-label="버전 · 업데이트 이력 보기" title="버전 · 업데이트 이력 보기">v1.1.0 · schema v3</button>
+      <button id="appVersionBadge" class="ver ver-chip" type="button" aria-label="버전 · 업데이트 이력 보기" title="버전 · 업데이트 이력 보기">v1.2.0 · schema v3</button>
     </div>
   </div>
   <div class="top-actions">
@@ -188,7 +188,10 @@
 
     <div id="countdown" class="countdown hidden" aria-live="assertive"></div>
     <div id="recordedToast" class="recorded-toast hidden" aria-live="polite"></div>
-    <button id="btnStartMotion" class="start-btn" type="button">시작</button>
+    <div id="assessControls" class="assess-controls">
+      <button id="btnPrevMotion" class="prev-btn" type="button" disabled title="이전 항목 재측정">← 이전</button>
+      <button id="btnStartMotion" class="start-btn" type="button">시작</button>
+    </div>
 
     <div id="settingsOverlay" class="settings-overlay hidden" role="dialog" aria-label="뷰어 설정">
       <div class="settings-head">
