@@ -24,7 +24,7 @@
     <div class="logo" aria-hidden="true">◎</div>
     <div class="brand-text">
       <h1>환자 동작 평가</h1>
-      <button id="appVersionBadge" class="ver ver-chip" type="button" aria-label="버전 · 업데이트 이력 보기" title="버전 · 업데이트 이력 보기">v1.3.0 · schema v3</button>
+      <button id="appVersionBadge" class="ver ver-chip" type="button" aria-label="버전 · 업데이트 이력 보기" title="버전 · 업데이트 이력 보기">v1.4.0 · schema v3</button>
     </div>
   </div>
   <div class="top-actions">
@@ -112,6 +112,14 @@
         <p class="muted small" id="setupFocusNote"></p>
       </div>
     </div>
+    <div class="panel calib-panel" id="setupCalibPanel">
+      <div class="panel-head">
+        <h3>캘리브레이션 · 0점 기준</h3>
+        <span class="chip" id="setupCalibChip">미적용</span>
+      </div>
+      <p class="muted small" id="setupCalibSummary">정면 차렷 자세를 짧게 캡처해 카메라 수평 기울기(롤)·체간 영점·환자 분절 기준 길이를 저장합니다. 선택 사항이며, 적용하지 않아도 그대로 측정할 수 있습니다.</p>
+      <div class="btn-row"><button id="btnCalibOpenSetup" class="btn" type="button">📐 캘리브레이션</button></div>
+    </div>
     <div class="setup-actions panel">
       <label class="switch-row">
         <input type="checkbox" id="setupSimToggle">
@@ -169,8 +177,10 @@
         <span class="hud-badge hidden" id="hudSimBadge">시뮬레이션</span>
         <span class="hud-badge hidden" id="hudFocusBadge">초점 고정</span>
         <span class="hud-badge hidden" id="hudDetect">자세 감지됨</span>
+        <span class="hud-badge quality hidden" id="hudQuality">인식 양호</span>
       </div>
       <div class="viewer-btns">
+        <button id="btnCalibOpenHud" class="icon-btn calib-btn" type="button" aria-label="캘리브레이션 모드 열기" title="캘리브레이션 모드">📐 캘리브</button>
         <button id="btnQuickRotate" class="icon-btn rot-btn" type="button" aria-label="카메라 회전 보정 90도씩 돌리기" title="카메라 회전 보정 (0° → 90° → 180° → 270°)">↻ 0°</button>
         <button id="btnAbortAssess" class="icon-btn danger" type="button" aria-label="측정 중단">✕ 중단</button>
         <button id="btnViewerSettings" class="icon-btn" type="button" aria-label="뷰어 설정">⚙ 설정</button>
@@ -186,6 +196,7 @@
       <p class="guide-tip" id="guideTip"></p>
       <div class="guide-live" id="guideLive">현재 각도 <b id="liveAngle">—</b></div>
       <div class="guide-status" id="guideStatus"></div>
+      <div class="comp-chips" id="compChips" aria-live="polite"></div>
     </div>
 
     <div id="countdown" class="countdown hidden" aria-live="assertive"></div>
@@ -202,6 +213,35 @@
         <button id="btnCloseViewerSettings" class="icon-btn" type="button" aria-label="설정 닫기">✕</button>
       </div>
       <div id="viewerSettingsBody" class="settings-body"></div>
+    </div>
+
+    <div id="calibOverlay" class="calib-overlay hidden" role="dialog" aria-modal="true" aria-label="캘리브레이션 모드">
+      <div class="calib-head">
+        <div><h3>캘리브레이션 모드</h3><span class="calib-sub">정면 기준 자세 · 카메라 롤 · 체간 영점 · 분절 기준 길이</span></div>
+        <button id="btnCalibClose" class="icon-btn" type="button" aria-label="캘리브레이션 닫기">✕ 닫기</button>
+      </div>
+      <div class="calib-body">
+        <div id="calibStatus" class="calib-status">편하게 선 자세로 서 주세요. 약 2초 안정되면 자동으로 캡처됩니다.</div>
+        <div class="calib-meter"><div id="calibMeterBar" class="calib-meter-bar"></div></div>
+        <div class="calib-actions">
+          <button id="btnCalibCapture" class="btn primary small-btn" type="button">지금 캡처</button>
+          <button id="btnCalibRetake" class="btn small-btn hidden" type="button">다시 측정</button>
+          <button id="btnCalibZero" class="btn small-btn" type="button">0점 테스트</button>
+        </div>
+        <div id="calibResult" class="calib-result hidden"></div>
+        <div class="calib-actions hidden" id="calibApplyRow">
+          <button id="btnCalibApply" class="btn primary small-btn" type="button">적용하기</button>
+          <button id="btnCalibReset" class="btn ghost small-btn" type="button">기본값으로 초기화</button>
+        </div>
+        <div id="calibZero" class="calib-zero hidden">
+          <div class="calib-zero-head">
+            <h4>0점 테스트 <span class="muted small">실시간 영점 확인</span></h4>
+            <span id="zeroVerdict" class="zero-verdict">—</span>
+          </div>
+          <p class="calib-zero-hint">편하게 차렷 자세로 서서 보정 전/후 값을 확인하세요. 허용 오차 ±5° · 팔 하수 0~15°(음수 없음)</p>
+          <div id="zeroTable" class="zero-table"></div>
+        </div>
+      </div>
     </div>
   </div>
 </div>

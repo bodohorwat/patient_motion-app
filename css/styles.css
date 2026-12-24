@@ -767,6 +767,91 @@ table.result-table { width: 100%; border-collapse: collapse; font-size: 14px; mi
   .release-date { margin-left: 0; }
 }
 
+/* ───────── v1.4.0 캘리브레이션 · 0점 테스트 · 움직임 품질 ───────── */
+.calib-panel .panel-head { margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.calib-panel .panel-head h3 { margin-bottom: 0; font-size: 16px; }
+.calib-panel .chip.applied { background: var(--good-soft); color: var(--good-ink); border-color: var(--good-line); }
+.calib-panel .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+
+.quality-badge {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 800;
+  border-radius: 999px; padding: 2px 9px; border: 1px solid transparent; white-space: nowrap;
+}
+.quality-badge.q-good { background: var(--good-soft); color: var(--good-ink); border-color: var(--good-line); }
+.quality-badge.q-mid { background: var(--warn-soft); color: var(--warn-ink); border-color: var(--warn-line); }
+.quality-badge.q-bad { background: var(--bad-soft); color: var(--bad-ink); border-color: var(--bad-line); }
+.comp-badge {
+  display: inline-flex; align-items: center; gap: 3px; font-size: 12px; font-weight: 700;
+  border-radius: 8px; padding: 2px 8px; background: var(--warn-soft); color: var(--warn-ink);
+  border: 1px solid var(--warn-line); margin: 1px 3px 1px 0; white-space: nowrap;
+}
+.quality-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.quality-cell .item-view { display: inline-block; margin-left: 4px; }
+
+/* 측정 화면 품질 배지 · 보상작용 칩 */
+.hud-badge.quality { background: rgba(16, 185, 129, 0.94); color: #022c22; border-color: rgba(110, 231, 183, 0.8); }
+.hud-badge.quality.warn { background: rgba(245, 158, 11, 0.95); color: #1c1200; border-color: rgba(253, 230, 138, 0.8); }
+.comp-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 8px; }
+.comp-chip {
+  display: inline-flex; align-items: center; font-size: clamp(12px, 1.5vw, 17px); font-weight: 800;
+  padding: 4px 12px; border-radius: 999px; background: rgba(180, 83, 9, 0.9); color: #fff7ed;
+  border: 1px solid rgba(253, 186, 116, 0.75); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+}
+
+/* 캘리브레이션 오버레이 (측정 화면 위) */
+.calib-overlay {
+  position: absolute; top: 60px; left: 50%; transform: translateX(-50%); width: min(94%, 520px);
+  max-height: calc(100% - 76px); overflow: auto; z-index: 10;
+  background: var(--glass-strong); color: #f1f5f9; border: 1px solid var(--glass-line);
+  border-radius: 18px; padding: 14px 16px 16px; box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+  font-size: 14px; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+}
+.calib-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.calib-head h3 { font-size: 17px; margin: 0; }
+.calib-sub { display: block; font-size: 11.5px; color: #94a3b8; margin-top: 2px; }
+.calib-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.calib-status { font-size: 14px; font-weight: 700; color: #fde68a; min-height: 1.4em; }
+.calib-meter { height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); overflow: hidden; }
+.calib-meter-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #0d9488, #5eead4); transition: width .12s linear; }
+.calib-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.calib-actions .btn { box-shadow: none; }
+.calib-overlay .btn.ghost { color: #99f6e4; }
+.calib-overlay .btn.ghost:hover { background: rgba(13, 148, 136, 0.3); }
+.calib-result { border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 13px; padding: 8px 10px; background: rgba(15, 23, 42, 0.55); }
+.calib-result-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; font-size: 14.5px; }
+.calib-notes { font-size: 12.5px; color: #fca5a5; margin-bottom: 6px; }
+.calib-error { color: #fca5a5; font-weight: 700; }
+.calib-grid { display: grid; grid-template-columns: 1fr; gap: 0; }
+.calib-row { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; border-top: 1px dashed rgba(255, 255, 255, 0.1); font-size: 12.2px; }
+.calib-row:first-child { border-top: none; }
+.calib-row span { color: #94a3b8; }
+.calib-row b { color: #f8fafc; font-variant-numeric: tabular-nums; text-align: right; }
+.calib-zero { border: 1px solid rgba(94, 234, 212, 0.35); border-radius: 13px; padding: 8px 10px; background: rgba(13, 148, 136, 0.14); }
+.calib-zero-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.calib-zero-head h4 { margin: 0; font-size: 15px; }
+.calib-zero-hint { font-size: 11.5px; color: #94a3b8; margin: 2px 0 6px; }
+.zero-verdict { font-size: 13px; font-weight: 800; border-radius: 999px; padding: 3px 10px; background: #334155; color: #e2e8f0; }
+.zero-verdict.pass { background: #065f46; color: #d1fae5; border: 1px solid #34d399; }
+.zero-verdict.check { background: #92400e; color: #fef3c7; border: 1px solid #fbbf24; }
+.zero-table { display: flex; flex-direction: column; gap: 4px; }
+.zero-wait { font-size: 12.5px; color: #94a3b8; padding: 6px 0; }
+.zero-head-row, .zero-row { display: grid; grid-template-columns: 1.25fr 0.85fr 14px 0.85fr 62px; gap: 4px; align-items: center; font-size: 12px; }
+.zero-head-row { color: #94a3b8; font-weight: 700; font-size: 11px; }
+.zero-row { padding: 2px 0; border-top: 1px dashed rgba(255, 255, 255, 0.1); }
+.zr-label { font-weight: 700; color: #e2e8f0; }
+.zr-before, .zr-after { font-variant-numeric: tabular-nums; color: #cbd5e1; }
+.zr-before b, .zr-after b { color: #f8fafc; }
+.zr-arrow { color: #5eead4; text-align: center; }
+.viewer.mini .calib-btn { display: none; }
+
+@media (max-width: 640px) {
+  .calib-overlay { top: 8px; width: calc(100% - 12px); max-height: calc(100% - 16px); padding: 10px 10px 12px; }
+  .zero-head-row, .zero-row { grid-template-columns: 1.2fr 0.8fr 10px 0.8fr 52px; font-size: 11px; }
+  .calib-btn { padding: 4px 6px; font-size: 11px; }
+  .calib-row { font-size: 12px; }
+  .quality-cell .item-view { display: none; }
+}
+
 /* ───────── 인쇄(PDF 저장) ───────── */
 @media print {
   @page { size: A4; margin: 10mm; }

@@ -91,6 +91,10 @@ export function buildRomRows(assessment, patient, prevAssessment = null) {
       oppositeValue: null, sideDiff: null,
       editedAt: it.editedAt || null,
       note: it.note || '',
+      // v1.4.0 — 움직임 품질 · 보상작용 · 프레임 통계 (기존 기록에는 없으므로 빈 값으로 안전 처리)
+      compensations: Array.isArray(it.compensations) ? it.compensations : [],
+      quality: it.quality && it.quality.grade ? it.quality : (it.quality || null),
+      frames: it.frames || null,
     };
   }).filter(Boolean);
 
@@ -119,7 +123,22 @@ export function summarizeRom(rows) {
   const limited = rows.filter((r) => r.status === '제한').length;
   const increased = rows.filter((r) => r.status === '증가').length;
   const maxSideDiff = rows.reduce((m, r) => (r.sideDiff != null && r.sideDiff > m ? r.sideDiff : m), 0);
-  return { total, skipped, normal, limited, increased, maxSideDiff };
+  // v1.4.0 — 움직임 품질 요약 (보상작용 발생 건수 · 품질 주의 건수 · 부드러움 등급 분포)
+  const measured = rows.filter((r) => !r.skipped);
+  const compRows = measured.filter((r) => (r.compensations || []).length > 0);
+  const compensationItems = compRows.length;
+  const compensationEvents = measured.reduce((s, r) => s + (r.compensations || []).length, 0);
+  const qualityCaution = measured.filter((r) => r.quality?.grade === '불규칙').length;
+  const smoothCounts = { 매끄러움: 0, 보통: 0, 불규칙: 0, 없음: 0 };
+  for (const r of measured) {
+    const g = r.quality?.grade;
+    if (g && smoothCounts[g] != null) smoothCounts[g] += 1;
+    else smoothCounts['없음'] += 1;
+  }
+  return {
+    total, skipped, normal, limited, increased, maxSideDiff,
+    compensationItems, compensationEvents, qualityCaution, smoothCounts,
+  };
 }
 
 /* ───────────────────────── 균형능력평가 ───────────────────────── */

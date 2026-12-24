@@ -3,8 +3,8 @@
 // 버전을 올릴 때: APP_VERSION · APP_TAG · APP_RELEASES(맨 위) → CHANGELOG.md → README.md → git 태그
 
 export const APP_NAME = '환자 동작 평가';
-export const APP_VERSION = '1.3.0';
-export const APP_TAG = 'v1.3.0';
+export const APP_VERSION = '1.4.0';
+export const APP_TAG = 'v1.4.0';
 export const SCHEMA_VERSION = 3;          // IndexedDB / 백업 JSON 스키마 버전
 export const MIN_SUPPORTED_SCHEMA = 1;    // 복원 시 마이그레이션으로 받아들일 수 있는 최소 버전
 export const REFERENCE_VERSION = '2026-12-23';
@@ -35,6 +35,11 @@ export const MIGRATIONS = [
 // (최신 버전이 위에 오도록 정렬 — 버전 이력 모달에서 그대로 렌더링)
 // tag: nil이면 Git 태그 없이 커밋으로만 배포된 중간 패치입니다.
 export const APP_RELEASES = [
+  {
+    version: '1.4.0', tag: 'v1.4.0', date: '2026-12-24', commit: null,
+    title: '캘리브레이션 모드 · 0점 테스트 · 분절 길이 이상치 게이트 · 보상작용 감지 · 움직임 부드러움(SPARC/LDLJ)',
+    note: '오픈소스 davidpagnon/Sports2D(BSD 3-Clause)·23f3002138/rehabitation(MIT)의 알고리즘을 참고·이식(THIRD_PARTY_NOTICES.md). 측정 전·중 언제든 여는 캘리브레이션 모드(정면 기준 자세 약 2초 안정 후 자동/수동 캡처 → 카메라 롤·체간 영점·분절 기준 길이·전신 가시성 저장, 적용/다시 측정/초기화), 실시간 0점 테스트(어깨·골반 수평, 체간 수직축, 왼·오른팔 하수 보정 전/후와 ±5° 합격 배지, 음수 없음 확인), 분절 길이 일관성 게이트(개인 기준 대비 0.72~1.32배 벗어난 프레임 제외 + 인식 양호/흔들림 주의/분절 길이 이상 배지), 보상작용 감지(체간 기울기·어깨 으쓱·골반 기울기·체간 회전 → 화면 경고 칩·결과지·CSV·PNG 기록), 움직임 부드러움(SPARC·LDLJ·최대 각속도, 매끄러움/보통/불규칙 등급), 급변 각속도 이상치 Reject(1200°/s 초과 1프레임 점프 차단). 카메라 롤은 프레임 강체 회전으로만 적용해 어깨 외전 절대각은 그대로 유지(음수 없음).',
+  },
   {
     version: '1.3.0', tag: 'v1.3.0', date: '2026-12-24', commit: null,
     title: '카메라 회전 보정 · 오른쪽 어깨 내회전 수정 · 다음 건너뛰기 · 헛찍힘 방지 · 생년월일 롤 피커',

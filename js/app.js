@@ -17,6 +17,11 @@ import {
 import {
   buildRomRows, summarizeRom, buildBalanceResult, computeFootMetrics, downsampleTrajectory, buildShareSummary,
 } from './analysis.js';
+import {
+  QUALITY_CONFIG, applyCameraRoll, buildSegmentReference, evaluateSegmentQuality, captureCalibration,
+  computeZeroPointMetrics, computePostureMetrics, detectCompensation, aggregateCompensations,
+  computeSmoothness, formatCalibrationSummary, segmentLengths, sparcGrade,
+} from './quality.js';
 
 const fmtNum = (v, d = 1) => (d === 0 ? String(Math.round(Number(v))) : Number(v).toFixed(d));
 import * as X from './exporter.js';
@@ -38,6 +43,10 @@ const app = {
   lastExport: null,
   lastShareLink: null,
   ready: false,
+  calibrations: {},   // v1.4.0 — 환자별 캘리브레이션(롤·체간 영점·분절 기준 길이), meta 'calibrations'에 영구 저장
+  calibration: null,
+  calibMode: null,    // v1.4.0 — 캘리브레이션 모드/0점 테스트 상태
+  qualityScratch: {},
 };
 window.__app = app;
 
@@ -64,6 +73,27 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const round1 = (v) => Math.round(v * 10) / 10;
 const SEX_KO = { M: '남', F: '여', other: '기타', unspecified: '미입력' };
 const REASON_KO = { auto: '자동 백업', manual: '수동', 'pre-migration': '마이그레이션 전', 'pre-import': '복원 전', 'pre-restore': '복원 전' };
+
+/* v1.4.0 — 캘리브레이션 조회·메타 */
+function calibrationFor(patientId) {
+  return patientId ? (app.calibrations?.[patientId] || null) : null;
+}
+function activeCalibration(patientId = null) {
+  const pid = patientId || app.session?.patientId || app.calibMode?.patientId || app.setup?.patientId
+    || app.result?.assessment?.patientId || app.selectedPatientId;
+  return calibrationFor(pid);
+}
+function calibrationMeta(cal) {
+  if (!cal || cal.ok === false || cal.cameraRollDeg == null) return { applied: false };
+  return {
+    applied: true, appliedAt: cal.appliedAt || null, capturedAt: cal.capturedAt || null,
+    cameraRollDeg: cal.cameraRollDeg,
+    shoulderHorizontalDeg: cal.shoulderHorizontalDeg ?? null, pelvisHorizontalDeg: cal.pelvisHorizontalDeg ?? null,
+    trunkZeroDeg: cal.trunkZeroDeg, armHangL: cal.armHangL ?? null, armHangR: cal.armHangR ?? null,
+    segments: cal.segments || null, segmentRatios: cal.segmentRatios || null,
+    quality: cal.quality || null, frames: cal.frames || null,
+  };
+}
 
 function emptyPain() { return { present: null, location: '', vas: null, memo: '' }; }
 
@@ -813,6 +843,7 @@ function renderSetup() {
   $('#setupFocusNote').textContent = '초점 고정: 실제 카메라 모드에서 시작 시 focusMode: manual 적용을 자동 시도하고, 지원하지 않는 기기는 화면에 안내를 표시합니다.';
   $('#setupSimToggle').checked = !!app.settings.simulation;
   $('#setupDemoSpeed').value = String(app.settings.demoSpeed || 1);
+  renderSetupCalibSummary();
 }
 
 function updateOrderPreview() {
@@ -1014,9 +1045,9 @@ async function startViewerSource(token) {
       showCameraFailure(`자세 인식 모델을 불러오지 못했습니다: ${e?.message || e}`);
       return;
     }
-    if (app.sessionToken !== token || !app.session) return;
+    if (app.sessionToken !== token || (!app.session && !app.calibMode?.active)) return;
     const res = await startCamera($('#video'), { deviceId: app.settings.cameraId });
-    if (app.sessionToken !== token || !app.session) { stopStream(res.stream); return; }
+    if (app.sessionToken !== token || (!app.session && !app.calibMode?.active)) { stopStream(res.stream); return; }
     if (!res.ok) { showCameraFailure(res.focusDetail || '카메라를 시작할 수 없습니다.'); return; }
     viewerState.stream = res.stream;
     viewerState.camW = res.width || 1280; viewerState.camH = res.height || 720;
@@ -1163,6 +1194,7 @@ function drawViewer() {
 /* ── 시뮬레이션 프레임 ── */
 function buildSimFrame(now) {
   const s = app.session;
+  if (app.calibMode?.active) return simulatePose('front', null, null, 0);
   if (!s) return simulatePose('front', null, null, 0);
   if (s.type === 'rom') return simRomFrame(now, s);
   return simBalanceFrame(now, s);
@@ -1393,18 +1425,34 @@ function medianOfWindow(vals) {
   return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
 }
 
-/** 단일 프레임 스파이크 완화 — 최근 5프레임 중앙값 (최대값 정확도는 유지) */
-function smoothRomValue(s, rawValue) {
+/** 단일 프레임 스파이크 완화 — 최근 5프레임 중앙값 (최대값 정확도는 유지)
+ *  v1.4.0 — 급변 각속도 이상치 Reject (Sports2D Hampel 후처리 발상): 직전 허용값 대비
+ *  각속도 상한(기본 1200°/s)을 넘는 1프레임 폭주(예: 80° 점프)는 거부하고 직전 안정값을 유지한다. */
+function smoothRomValue(s, rawValue, now = performance.now()) {
   if (rawValue == null || !Number.isFinite(rawValue)) return null;
   if (!Array.isArray(s.valueWindow)) s.valueWindow = [];
+  const last = s.valueWindow.length ? s.valueWindow[s.valueWindow.length - 1] : null;
+  const prevT = s.lastAcceptedAt;
+  if (last != null && prevT != null) {
+    const dtRaw = (now - prevT) / 1000;
+    const dt = Math.min(0.2, Math.max(1 / 30, dtRaw));
+    const rate = Math.abs(rawValue - last) / dt;
+    if (dtRaw > 0 && rate > QUALITY_CONFIG.maxAngleRateDegPerSec) {
+      s.angleRejects = (s.angleRejects || 0) + 1;
+      s.lastRejected = { raw: round1(rawValue), rate: round1(rate), at: now };
+      return medianOfWindow(s.valueWindow);
+    }
+  }
   s.valueWindow.push(rawValue);
   if (s.valueWindow.length > ROM_MEDIAN_WINDOW) s.valueWindow.shift();
+  s.lastAcceptedAt = now;
   return medianOfWindow(s.valueWindow);
 }
 
 const SHUTTER_KEYS = ['Enter', 'Space', ' ', 'AudioVolumeUp', 'VolumeUp', 'MediaTrackNext'];
 /** 블루투스 리모컨·키보드 셔터 — 측정 화면에서 현재 상태가 ‘안내(guide)’이면 시작을 누른 것과 같게 동작 */
 function handleShutterKey(e) {
+  if (app.calibMode?.active) return;
   const s = app.session;
   if (!s) return;
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
@@ -1472,6 +1520,271 @@ function beginSessionIfReady() {
   if (!s) return;
   if (s.type === 'rom') beginTask();
   else beginBalanceFoot();
+}
+
+/* ── v1.4.0 캘리브레이션 모드 · 0점 테스트 UI ── */
+function renderSetupCalibSummary() {
+  const chip = $('#setupCalibChip'); const txt = $('#setupCalibSummary');
+  if (!chip || !txt) return;
+  const pid = app.setup?.patientId || app.selectedPatientId;
+  const cal = calibrationFor(pid);
+  app.calibration = cal;
+  if (cal && cal.cameraRollDeg != null) {
+    chip.textContent = '적용됨';
+    chip.classList.add('applied');
+    const when = cal.capturedAt ? new Date(cal.capturedAt).toLocaleString('ko-KR') : '-';
+    txt.textContent = `캘리브레이션 적용됨 — ${formatCalibrationSummary(cal)} · 가시성 ${cal.quality === 'good' ? '양호' : '주의'} (${when} 캡처)`;
+  } else {
+    chip.textContent = '미적용';
+    chip.classList.remove('applied');
+    txt.textContent = '정면 차렷 자세를 짧게 캡처해 카메라 수평 기울기(롤)·체간 영점·환자 분절 기준 길이를 저장합니다. 선택 사항이며, 적용하지 않아도 그대로 측정할 수 있습니다.';
+  }
+}
+
+function buildCalibResultHtml(res) {
+  if (!res || res.ok === false) return `<div class="calib-error">${esc(res?.error || '캡처를 완료하지 못했습니다.')}</div>`;
+  const qOk = res.quality === 'good';
+  const seg = res.segments || {};
+  const sgn = (v) => `${v > 0 ? '+' : ''}${v}°`;
+  const row = (k, v, cls = '') => `<div class="calib-row ${cls}"><span>${k}</span><b>${v}</b></div>`;
+  const cm = (m) => (m == null ? '—' : `${Math.round(m * 100)}cm`);
+  return `<div class="calib-result-head"><b>캡처 결과</b><span class="quality-badge ${qOk ? 'q-good' : 'q-mid'}" id="calibQualityBadge">전신 가시성 ${qOk ? '양호' : '주의'}</span></div>
+    ${res.notes?.length ? `<div class="calib-notes">⚠ ${res.notes.map(esc).join(' · ')}</div>` : ''}
+    <div class="calib-grid">
+      ${row('카메라/어깨 수평 기울기 (롤)', sgn(res.cameraRollDeg))}
+      ${row('어깨 수평 (보정 전)', sgn(res.shoulderHorizontalDeg))}
+      ${row('골반 수평 (보정 전)', sgn(res.pelvisHorizontalDeg))}
+      ${row('체간 영점 (보정 후)', sgn(res.trunkZeroDeg))}
+      ${row('왼팔 하수 (어깨 외전)', `${res.armHangL}°`)}
+      ${row('오른팔 하수 (어깨 외전)', `${res.armHangR}°`)}
+      ${row('기준 분절 길이 (위팔)', `${cm(seg.upperArmL)} / ${cm(seg.upperArmR)}`)}
+      ${row('기준 분절 길이 (허벅지)', `${cm(seg.thighL)} / ${cm(seg.thighR)}`)}
+      ${row('좌우 비율 (위팔 · 허벅지)', `${res.segmentRatios?.upperArmLR ?? '—'} · ${res.segmentRatios?.thighLR ?? '—'}`)}
+      ${row('전신 가시성 (머리~발목)', `${res.visibility?.headOk ? '머리 양호' : '머리 주의'} · ${res.visibility?.inFrameOk ? '전신 프레임 안' : '전신 밖'} (${res.frames}프레임)`)}
+    </div>`;
+}
+
+function renderCalibOverlay() {
+  const m = app.calibMode;
+  if (!m) return;
+  const status = $('#calibStatus'); const bar = $('#calibMeterBar');
+  const resultEl = $('#calibResult'); const applyRow = $('#calibApplyRow');
+  const retake = $('#btnCalibRetake'); const captureBtn = $('#btnCalibCapture');
+  if (!status) return;
+  if (m.phase === 'waiting') {
+    status.textContent = m.statusText || '편하게 선 자세로 서 주세요. 약 2초 안정되면 자동으로 캡처됩니다.';
+    captureBtn.classList.remove('hidden');
+    retake.classList.add('hidden');
+    resultEl.classList.add('hidden');
+    applyRow.classList.add('hidden');
+    bar.style.width = `${Math.max(0, Math.min(100, Math.round((m.stableMs / QUALITY_CONFIG.calibrationStableMs) * 100)))}%`;
+  } else if (m.phase === 'captured') {
+    status.textContent = m.result?.ok
+      ? (m.appliedNow ? '캘리브레이션이 적용되었습니다. 아래 0점 테스트로 영점을 확인하세요.' : '기준 자세가 캡처되었습니다. 적용하거나 다시 측정하세요.')
+      : (m.result?.error || '다시 시도해 주세요.');
+    captureBtn.classList.add('hidden');
+    retake.classList.remove('hidden');
+    resultEl.classList.remove('hidden');
+    resultEl.innerHTML = buildCalibResultHtml(m.result);
+    applyRow.classList.toggle('hidden', !m.result?.ok);
+    bar.style.width = '100%';
+  }
+  const zeroEl = $('#calibZero');
+  if (zeroEl) zeroEl.classList.toggle('hidden', !m.zeroActive);
+}
+
+function renderZeroTable(z) {
+  const table = $('#zeroTable'); const verdict = $('#zeroVerdict');
+  if (!table || !verdict) return;
+  if (!z) {
+    verdict.textContent = '—'; verdict.className = 'zero-verdict';
+    table.innerHTML = '<div class="zero-wait">자세를 인식하는 중… 차렷 자세로 서 주세요.</div>';
+    return;
+  }
+  verdict.textContent = z.verdict;
+  verdict.className = `zero-verdict ${z.pass ? 'pass' : 'check'}`;
+  const fmt = (v) => (v == null ? '—' : `${v > 0 ? '+' : ''}${v}°`);
+  const rows = Object.values(z.checks).map((c) => `<div class="zero-row" data-zero="${c.key}">
+      <span class="zr-label">${c.label}</span>
+      <span class="zr-before">보정 전 <b>${fmt(c.before)}</b></span>
+      <span class="zr-arrow">→</span>
+      <span class="zr-after">보정 후 <b>${fmt(c.after)}</b></span>
+      <span class="quality-badge ${c.ok ? 'q-good' : 'q-bad'}">${c.ok ? '양호' : '보정 필요'}</span>
+    </div>`).join('');
+  table.innerHTML = `<div class="zero-head-row"><span>항목</span><span>보정 전</span><span></span><span>보정 후</span><span>판정</span></div>${rows}`;
+}
+
+function handleCalibFrame(now, fr) {
+  const m = app.calibMode;
+  if (!m || !m.active || !fr?.world) return;
+  const segRef = (m.zeroApplied ? m.appliedCal?.segments : null) || null;
+  const segEval = segRef ? evaluateSegmentQuality(fr.world, segRef) : { ok: true };
+  // 0점 테스트는 적용 후(또는 이미 적용된 환자) 언제든 실시간 갱신
+  if (m.zeroActive) {
+    const cal = m.zeroApplied ? m.appliedCal : null;
+    const z = computeZeroPointMetrics(fr.world, cal);
+    m.zero = z;
+    if (now - (m.lastZeroUiAt || 0) >= 150) {
+      m.lastZeroUiAt = now;
+      renderZeroTable(z);
+    }
+  }
+  if (m.phase === 'waiting') {
+    const w = fr.world;
+    const visOk = [11, 12, 23, 24, 27, 28].every((i) => (w[i]?.visibility ?? 1) >= 0.5);
+    if (visOk) {
+      if (!m.stableSince) m.stableSince = now;
+      m.frames.push({ world: w, image: fr.image || null });
+      if (m.frames.length > 400) m.frames.shift();
+      m.stableMs = now - m.stableSince;
+      if (m.stableMs >= QUALITY_CONFIG.calibrationStableMs) captureCalibNow();
+    } else {
+      m.stableSince = 0; m.frames = []; m.stableMs = 0;
+    }
+    updateQualityBadge(null, segEval);
+    if (now - (m.lastUiAt || 0) >= 120) {
+      m.lastUiAt = now;
+      const remain = Math.max(0, (QUALITY_CONFIG.calibrationStableMs - m.stableMs) / 1000);
+      m.statusText = visOk
+        ? `자세를 인식했습니다. 그대로 서 있으면 약 ${remain.toFixed(1)}초 뒤 자동 캡처됩니다.`
+        : '전신이 보이도록 서 주세요. 머리부터 발목까지 화면에 들어와야 합니다.';
+      renderCalibOverlay();
+    }
+    return;
+  }
+}
+
+function captureCalibNow() {
+  const m = app.calibMode;
+  if (!m || m.phase !== 'waiting') return;
+  if (m.frames.length < 3) {
+    m.result = { ok: false, error: '자세가 충분히 인식되지 않았습니다. 전신이 화면에 들어오게 서서 다시 시도해 주세요.' };
+    m.phase = 'captured';
+    renderCalibOverlay();
+    return;
+  }
+  const res = captureCalibration(m.frames.slice(), { patientId: m.patientId });
+  m.result = res;
+  m.phase = 'captured';
+  m.zeroActive = false;
+  m.zero = null;
+  m.appliedNow = false;
+  app.audio?.beep?.(880, 0.08);
+  renderCalibOverlay();
+  renderZeroTable(null);
+}
+
+function retakeCalib() {
+  const m = app.calibMode;
+  if (!m) return;
+  m.phase = 'waiting'; m.frames = []; m.stableSince = 0; m.stableMs = 0; m.statusText = '';
+  m.result = null; m.zeroActive = false; m.zero = null; m.appliedNow = false;
+  renderCalibOverlay();
+  renderZeroTable(null);
+}
+
+async function applyCalib() {
+  const m = app.calibMode;
+  if (!m || !m.result?.ok) return;
+  const res = { ...m.result, ok: true, appliedAt: nowIso() };
+  app.calibrations = { ...(app.calibrations || {}), [m.patientId]: res };
+  await app.store.setMeta('calibrations', app.calibrations);
+  m.appliedCal = res;
+  m.zeroApplied = true;
+  m.zeroActive = true;
+  m.appliedNow = true;
+  app.calibration = res;
+  renderCalibOverlay();
+  renderZeroTable(null);
+  renderSetupCalibSummary();
+  toast('캘리브레이션 적용됨 — 0점 테스트로 영점을 확인하세요.', 'ok', 2600);
+}
+
+async function resetCalib() {
+  const m = app.calibMode;
+  const pid = m?.patientId || app.session?.patientId || app.setup?.patientId || app.selectedPatientId;
+  if (pid) {
+    const next = { ...(app.calibrations || {}) };
+    delete next[pid];
+    app.calibrations = next;
+    await app.store.setMeta('calibrations', app.calibrations);
+  }
+  if (m) { m.appliedCal = null; m.zeroApplied = false; m.zeroActive = !!m.result?.ok; m.appliedNow = false; }
+  app.calibration = calibrationFor(pid);
+  renderCalibOverlay();
+  renderZeroTable(null);
+  renderSetupCalibSummary();
+  toast('캘리브레이션을 기본값(미적용)으로 초기화했습니다.', 'ok', 2400);
+}
+
+function toggleZeroTest() {
+  const m = app.calibMode;
+  if (!m) return;
+  m.zeroActive = !m.zeroActive;
+  m.zero = null;
+  renderCalibOverlay();
+  renderZeroTable(null);
+}
+
+async function openCalibrationMode(source = 'setup') {
+  if (app.calibMode?.active) return;
+  const s = app.session;
+  const pid = s?.patientId || app.setup?.patientId || app.selectedPatientId;
+  if (!pid) { toast('먼저 환자를 선택해 주세요.', 'warn'); return; }
+  app.audio?.unlock?.();
+  const existing = calibrationFor(pid);
+  const m = {
+    active: true, source: s ? 'hud' : 'setup', patientId: pid,
+    phase: 'waiting', frames: [], stableSince: 0, stableMs: 0, lastUiAt: 0, lastZeroUiAt: 0,
+    statusText: '', result: null, zeroActive: !!existing, zero: null,
+    zeroApplied: !!existing, appliedCal: existing || null, prevSessionPhase: s?.phase || null,
+  };
+  app.calibMode = m;
+  if (s) {
+    // 측정 중 열기: 프레임을 캘리브레이션으로 돌리고 자동 진행·타이머 정지
+    clearTimeout(app._autoStartTimer); clearTimeout(app._autoArmTimer); clearTimeout(app._advanceTimer);
+    app.audio.stopSpeech();
+  } else {
+    app.sessionToken = (app.sessionToken || 0) + 1;
+    m.token = app.sessionToken;
+    $('#assessScreen').classList.remove('hidden');
+    setViewerMini(false);
+    $('#settingsOverlay').classList.add('hidden');
+    hideRecordedToast(); hideCountdown();
+    app.qualityScratch = {};
+    await startViewerSource(m.token);
+    if (app.sessionToken !== m.token || app.calibMode !== m) return;
+  }
+  $('#guideOverlay').classList.add('hidden');
+  $('#assessControls').classList.add('hidden');
+  $('#compChips')?.classList.add('hidden');
+  $('#calibOverlay').classList.remove('hidden');
+  renderCalibOverlay();
+  renderZeroTable(null);
+}
+
+function closeCalibrationMode() {
+  const m = app.calibMode;
+  if (!m) return;
+  app.calibMode = null;
+  $('#calibOverlay').classList.add('hidden');
+  $('#guideOverlay').classList.remove('hidden');
+  $('#assessControls').classList.remove('hidden');
+  $('#hudQuality')?.classList.add('hidden');
+  $('#compChips')?.classList.add('hidden');
+  lastChipText = '__reset__';
+  const s = app.session;
+  if (!s) {
+    app.sessionToken = (app.sessionToken || 0) + 1;
+    stopViewerLoop();
+    $('#assessScreen').classList.add('hidden');
+    renderSetupCalibSummary();
+    return;
+  }
+  // 측정 중이었으면 현재 단계 안내부터 다시 시작 (일시정지 경과 시간으로 인한 오작동 방지)
+  viewerState.filter.reset();
+  if (s.type === 'rom') beginTask(); else beginBalanceFoot();
+  renderSetupCalibSummary();
 }
 
 function currentPatient() {
@@ -1588,6 +1901,9 @@ function startCurrentTask(source = 'user') {
     const tg = t.targets[s.targetIndex];
     const m = MOTIONS[tg.motionId];
     s.valueWindow = []; s.extremeWindow = [];
+    // v1.4.0 — 항목별 품질·보상작용·부드러움 수집 상태 초기화
+    s.lastAcceptedAt = null; s.trackSeries = []; s.compMap = {}; s.trackFrames = 0;
+    s.segOutliersItem = 0; s.angleRejects = 0; s._recentSeg = [];
     // 직전 동작 자세의 스무딩 잔상이 새 동작 시작값(startValue)을 오염시키지 않도록 필터 초기화
     viewerState.filter.reset();
     const label = `${tg.side ? `${SIDE_KO[tg.side]} ` : ''}${m.nameKo}`;
@@ -1610,13 +1926,58 @@ function startCurrentTask(source = 'user') {
   updatePrevButton();
 }
 
+/* ── v1.4.0 품질 배지 · 보상작용 칩 도우미 ── */
+function updateQualityBadge(stateObj, segEval, rawValue = undefined) {
+  const el = $('#hudQuality');
+  if (!el) return;
+  const st = stateObj || app.qualityScratch;
+  if (!st) return;
+  if (!Array.isArray(st._recentSeg)) st._recentSeg = [];
+  st._recentSeg.push(segEval?.ok === false ? 1 : 0);
+  if (st._recentSeg.length > 30) st._recentSeg.shift();
+  const rate = st._recentSeg.reduce((a, b) => a + b, 0) / Math.max(1, st._recentSeg.length);
+  let label = '인식 양호'; let ok = true;
+  if (segEval?.ok === false) { label = '분절 길이 이상'; ok = false; }
+  else if (rate >= 0.2 || rawValue === null) { label = '흔들림 주의'; ok = false; }
+  el.classList.remove('hidden');
+  el.textContent = label;
+  el.classList.toggle('ok', ok);
+  el.classList.toggle('warn', !ok);
+  if (stateObj) stateObj.qualityState = label;
+}
+
+function collectCompensations(s, flags) {
+  if (!s.compMap) s.compMap = {};
+  s.trackFrames = (s.trackFrames || 0) + 1;
+  for (const f of flags || []) {
+    const e = s.compMap[f.type] || (s.compMap[f.type] = { type: f.type, label: f.label, count: 0, peak: f.value, text: f.text });
+    e.count += 1;
+    if (Math.abs(f.value) >= Math.abs(e.peak)) { e.peak = f.value; e.text = f.text; }
+  }
+}
+
+let lastChipText = '';
+function showCompChips(flags) {
+  const el = $('#compChips');
+  if (!el) return;
+  const arr = (flags || []).map((f) => f.text);
+  const key = arr.join('|');
+  if (key === lastChipText) return;
+  lastChipText = key;
+  if (!arr.length) { el.innerHTML = ''; el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  el.innerHTML = arr.map((t) => `<span class="comp-chip">⚠ ${esc(t)}</span>`).join('');
+}
+
 function handlePoseFrame(now, fr) {
+  if (app.calibMode?.active) { handleCalibFrame(now, fr); return; }
   const s = app.session;
   if (!s) return;
   if (s.type === 'rom') {
     const t = s.tasks[s.taskIndex];
     if (!t) return;
     if (t.kind === 'calibrate') {
+      updateQualityBadge(s, { ok: true });
       if (s.phase === 'calibrating') {
         s.calibFrames.push(fr.world);
         if (now - s.phaseStart >= 900) finishCalibration(now);
@@ -1626,14 +1987,36 @@ function handlePoseFrame(now, fr) {
     const target = t.targets[s.targetIndex];
     const motion = MOTIONS[target.motionId];
     const baseline = s.baselines[t.view] || null;
-    const raw = computeRaw(fr.world, baseline, app.settings.visibilityThreshold);
+    const cal = calibrationFor(s.patientId);
+    // v1.4.0 — 카메라 롤 보정(프레임 강체 회전): 해부학 각도는 불변, 화면 기준 지표만 보정
+    const world = cal?.cameraRollDeg ? applyCameraRoll(fr.world, cal.cameraRollDeg) : fr.world;
+    // v1.4.0 — 분절 길이 일관성 게이트 (Sports2D 영감): 기준 대비 벗어난 프레임은 측정에서 제외
+    const segRef = cal?.segments || baseline?.segments || null;
+    const segEval = segRef ? evaluateSegmentQuality(world, segRef) : { ok: true, flagged: [], maxDevPct: 0 };
+    if (!segEval.ok) {
+      if (s.phase === 'tracking') s.segOutliersItem = (s.segOutliersItem || 0) + 1;
+      updateQualityBadge(s, segEval);
+      s.lastSegOutlier = segEval.flagged;
+      showCompChips([]);
+      return;
+    }
+    const raw = computeRaw(world, baseline, app.settings.visibilityThreshold);
     const rawValue = computeAngle(motion, target.side, raw, baseline);
-    const value = smoothRomValue(s, rawValue);
+    const value = smoothRomValue(s, rawValue, now);
     s.currentValue = value;
     s.lastRaw = raw;
     s.lastRawValue = rawValue;
+    updateQualityBadge(s, segEval, rawValue);
     const live = $('#liveAngle');
     if (live) live.textContent = value == null ? '—' : `${Math.round(value)}°`;
+    // v1.4.0 — 보상작용 감지 (rehabitation 영감): tracking 중 프레임 플래그를 항목 단위로 병합
+    if (s.phase === 'tracking' && baseline) {
+      const flags = detectCompensation(target.motionId, target.side, raw, baseline, cal);
+      collectCompensations(s, flags);
+      showCompChips(flags);
+    } else if (s.phase !== 'tracking') {
+      showCompChips([]);
+    }
     processRomValue(now, value, motion, target, s, t);
   } else if (s.type === 'balance') {
     if (s.phase === 'stance') processBalanceFrame(now, fr);
@@ -1653,6 +2036,7 @@ function finishCalibration(now) {
     return;
   }
   s.baselines[t.view] = baseline;
+  baseline.segments = buildSegmentReference(frames);   // v1.4.0 — 뷰별 분절 기준 길이 (개인 기준)
   s.phase = 'recorded'; s.phaseStart = now;
   app.audio.beep(1040, 0.14);
   app.audio.flash('#e6fffa', 240);
@@ -1679,6 +2063,8 @@ function processRomValue(now, value, motion, target, s, t) {
     const lowOk = motion.staticOk ? true : (value == null || Math.abs(value) <= tol);
     if (!lowOk && elapsed < cooldown + GATE_EXTRA_WAIT_MS) return;
     s.phase = 'armed'; s.phaseStart = now; s.startValue = null; s.extreme = null; s.valueWindow = []; s.extremeWindow = [];
+    s.lastAcceptedAt = null; s.trackSeries = []; s.compMap = {}; s.trackFrames = 0;
+    s.segOutliersItem = 0; s.angleRejects = 0; s._recentSeg = [];
     app.audio.beep(880, 0.06);
     app.lastAnnouncement = { text: '시작', at: Date.now() };
     showBigNotice('시작!', 900, true);
@@ -1710,6 +2096,10 @@ function processRomValue(now, value, motion, target, s, t) {
     if (moved) {
       s.phase = 'tracking'; s.trackingStartAt = now;
       s.extreme = value; s.lastImprove = now; s.extremeWindow = [value];
+      // v1.4.0 — 부드러움(SPARC/LDLJ) 계산용 각도 시계열 시작 (시작값 → 현재값)
+      s.trackSeries = [];
+      if (s.startValue != null && Number.isFinite(s.startValue)) s.trackSeries.push({ t: 0, a: s.startValue });
+      s.trackSeries.push({ t: 0.02, a: value });
       setGuideStatus('최대 자세에서 약 1초 정지하면 자동으로 기록됩니다.', 'ok');
       setStartButton('측정 중…', true);
     }
@@ -1717,6 +2107,12 @@ function processRomValue(now, value, motion, target, s, t) {
   }
   if (s.phase === 'tracking') {
     if (value != null) {
+      // v1.4.0 — 부드러움·최대 각속도용 시계열 표본
+      if (!Array.isArray(s.trackSeries)) s.trackSeries = [];
+      const tt = (now - s.trackingStartAt) / 1000;
+      if (!s.trackSeries.length || tt > s.trackSeries[s.trackSeries.length - 1].t + 0.001) {
+        s.trackSeries.push({ t: Math.round(tt * 1000) / 1000, a: value });
+      }
       const isMin = motion.track === 'min';
       const improved = isMin ? value < s.extreme - 0.25 : value > s.extreme + 0.25;
       if (improved) {
@@ -1746,9 +2142,22 @@ function pickHoldMedian(windowVals, extreme) {
 
 function recordRomValue(now, motion, target, t, s) {
   const rounded = Math.round(pickHoldMedian(s.extremeWindow, s.extreme));
-  s.results.push({ motionId: target.motionId, side: target.side || null, view: t.view, value: rounded, recordedAt: nowIso() });
+  // v1.4.0 — 보상작용 플래그·부드러움 지표·프레임 통계를 항목에 함께 기록
+  const compensations = aggregateCompensations(s.compMap);
+  const smooth = computeSmoothness(s.trackSeries || []);
+  const quality = {
+    grade: smooth.grade, gradeLabel: smooth.grade || '—',
+    sparc: smooth.sparc, ldlj: smooth.ldlj, maxVelocity: smooth.maxVelocity,
+    n: smooth.n, duration: smooth.duration,
+  };
+  s.results.push({
+    motionId: target.motionId, side: target.side || null, view: t.view, value: rounded, recordedAt: nowIso(),
+    compensations, quality,
+    frames: { total: s.trackFrames || 0, segOutliers: s.segOutliersItem || 0, angleRejects: s.angleRejects || 0 },
+  });
   s.phase = 'recorded'; s.phaseStart = now;
   s.reMeasureNotice = null;
+  showCompChips([]);
   app.audio.shutter();
   app.audio.flash('#ffffff', 420);
   const label = `${motion.nameKo}${target.side ? ` · ${SIDE_KO[target.side]}` : ''}`;
@@ -1930,8 +2339,8 @@ function renderSessionPanel() {
       }
     }
     const curTitle = t ? (t.kind === 'calibrate' ? `${VIEWS[t.view].nameKo} · 준비 자세` : t.isGroup ? t.title : `${t.title}${t.side ? ` · ${SIDE_KO[t.side]}` : ''}`) : '';
-    panel.innerHTML = `<div class="sp-head"><span class="chip">환자 ${esc(patient?.name || '')}</span><h2>관절가동범위 측정${s.mode === 'remeasure' ? ' (재측정)' : ''}</h2></div>
-      <div class="sp-progress">단계 ${s.taskIndex + 1} / ${total} · ${esc(curTitle)} · 기록 ${s.results.length}개</div>
+    panel.innerHTML = `<div class="sp-head"><span class="chip">환자 ${esc(patient?.name || '')}</span><h2>관절가동범위 측정${s.mode === 'remeasure' ? ' (재측정)' : ''}</h2><span class="chip">${calibrationFor(s.patientId) ? '캘리 적용됨' : '캘리 미적용'}</span></div>
+      <div class="sp-progress">단계 ${s.taskIndex + 1} / ${total} · ${esc(curTitle)} · 기록 ${s.results.length}개 · 품질: ${esc(s.qualityState || '—')}</div>
       <p class="sp-note">뷰어가 최소화되었습니다. 우측 하단 뷰어의 ‘▴ 전체화면’을 누르면 다시 크게 볼 수 있습니다.</p>
       <ol class="task-list">${items}</ol>`;
   } else {
@@ -1970,9 +2379,15 @@ async function finishSession() {
           return { ...it, value: null, skipped: true, recordedAt: nv.recordedAt, editedAt: nowIso() };
         }
         base.editHistory = [...(base.editHistory || []), { at: nowIso(), type: 'remeasure', rowId: `${it.motionId}__${it.side || 'N'}`, from: it.value, to: nv.value }];
-        return { ...it, value: nv.value, skipped: false, recordedAt: nv.recordedAt, editedAt: nowIso() };
+        return { ...it, value: nv.value, skipped: false, recordedAt: nv.recordedAt, editedAt: nowIso(), compensations: nv.compensations || [], quality: nv.quality || it.quality || null, frames: nv.frames || null };
       });
       base.updatedAt = nowIso();
+      base.calibration = calibrationMeta(calibrationFor(base.patientId));
+      {
+        const part = app.patients.find((x) => x.id === base.patientId) || null;
+        const sum = summarizeRom(buildRomRows(base, part, null));
+        base.qualitySummary = { compensationItems: sum.compensationItems, compensationEvents: sum.compensationEvents, qualityCaution: sum.qualityCaution, smoothCounts: sum.smoothCounts };
+      }
       saved = await app.store.saveAssessment(base);
       app.session = null;
       closeAssessScreen();
@@ -1986,8 +2401,14 @@ async function finishSession() {
     const assessment = {
       type: 'rom', patientId: s.patientId, views: [...new Set(s.tasks.map((t) => t.view))],
       items: s.results.slice(), pain: emptyPain(), editHistory: [],
+      calibration: calibrationMeta(calibrationFor(s.patientId)),
       schemaVersion: SCHEMA_VERSION, appVersion: APP_VERSION,
     };
+    {
+      const part = app.patients.find((p) => p.id === s.patientId) || null;
+      const sum = summarizeRom(buildRomRows(assessment, part, null));
+      assessment.qualitySummary = { compensationItems: sum.compensationItems, compensationEvents: sum.compensationEvents, qualityCaution: sum.qualityCaution, smoothCounts: sum.smoothCounts };
+    }
     saved = await app.store.saveAssessment(assessment);
   } else {
     const right = s.feetResults.right || { duration: 0, trajectory: [] };
@@ -2004,6 +2425,7 @@ async function finishSession() {
     const assessment = {
       type: 'balance', patientId: s.patientId, views: ['front'], items: [],
       pain: emptyPain(), editHistory: [], balance,
+      calibration: calibrationMeta(calibrationFor(s.patientId)),
       schemaVersion: SCHEMA_VERSION, appVersion: APP_VERSION,
     };
     saved = await app.store.saveAssessment(assessment);
@@ -2092,6 +2514,62 @@ function painCardHtml(assessment) {
   </section>`;
 }
 
+function qualityCellHtml(r) {
+  if (r.skipped) return '—';
+  const q = r.quality;
+  if (!q || (!q.grade && q.maxVelocity == null)) return '<span class="muted">—</span>';
+  if (!q.grade) {
+    return `<span class="muted">—</span>${q.maxVelocity != null ? `<span class="item-view"> 최대 ${q.maxVelocity}°/s</span>` : ''}`;
+  }
+  const cls = q.grade === '불규칙' ? 'q-bad' : q.grade === '매끄러움' ? 'q-good' : 'q-mid';
+  return `<span class="quality-badge ${cls}">${esc(q.grade)}</span>${q.sparc != null ? `<span class="item-view"> SPARC ${q.sparc} · 최대 ${q.maxVelocity ?? '—'}°/s</span>` : ''}`;
+}
+
+function compCellHtml(r) {
+  if (r.skipped) return '—';
+  const comps = r.compensations || [];
+  if (!comps.length) return '<span class="muted">—</span>';
+  return comps.map((c) => `<span class="comp-badge">⚠ ${esc(c.text)}</span>`).join(' ');
+}
+
+function romQualityPanelHtml(R, sum) {
+  const { assessment, rows } = R;
+  const cal = assessment.calibration;
+  const calLine = cal?.applied ? `적용됨 — ${esc(formatCalibrationSummary(cal))}` : '미적용';
+  const measured = rows.filter((r) => !r.skipped);
+  const detailRows = measured.filter((r) => (r.quality && (r.quality.grade || r.quality.maxVelocity != null))
+    || (r.compensations || []).length || r.frames?.segOutliers || r.frames?.angleRejects);
+  const badgeCls = (g) => (g === '불규칙' ? 'q-bad' : g === '매끄러움' ? 'q-good' : 'q-mid');
+  const body = detailRows.map((r) => {
+    const q = r.quality || {};
+    const comps = r.compensations || [];
+    return `<tr data-quality-row="${r.rowId}">
+      <td><span class="item-name">${esc(r.nameKo)}${r.side ? `<span class="side-chip">${SIDE_KO[r.side]}</span>` : ''}</span></td>
+      <td>${q.grade ? `<span class="quality-badge ${badgeCls(q.grade)}">${esc(q.grade)}</span>` : '—'}</td>
+      <td class="num">${q.sparc != null ? q.sparc : '—'}</td>
+      <td class="num">${q.ldlj != null ? q.ldlj : '—'}</td>
+      <td class="num">${q.maxVelocity != null ? `${q.maxVelocity}°/s` : '—'}</td>
+      <td class="num">${q.n != null ? q.n : '—'}</td>
+      <td>${comps.length ? comps.map((c) => `<span class="comp-badge">⚠ ${esc(c.text)} <span class="muted">×${c.count}프레임</span></span>`).join(' ') : '<span class="muted">없음</span>'}</td>
+      <td class="num">${r.frames?.segOutliers ?? 0} / ${r.frames?.angleRejects ?? 0}</td>
+    </tr>`;
+  }).join('');
+  return `<section class="result-panel" id="romQualityPanel">
+    <h3>움직임 품질 · 보상작용 관찰</h3>
+    <div class="quality-summary">
+      <span class="sum-chip" id="qualityCalChip">캘리브레이션: ${calLine}</span>
+      <span class="sum-chip ${sum.compensationEvents ? 'warn' : ''}">보상작용 발생 ${sum.compensationEvents}건 (항목 ${sum.compensationItems})</span>
+      <span class="sum-chip ${sum.qualityCaution ? 'warn' : ''}">품질 주의 ${sum.qualityCaution}건</span>
+      <span class="sum-chip">부드러움 매끄러움 ${sum.smoothCounts.매끄러움} · 보통 ${sum.smoothCounts.보통} · 불규칙 ${sum.smoothCounts.불규칙}</span>
+    </div>
+    ${detailRows.length ? `<div class="table-wrap"><table class="result-table" id="romQualityTable" style="min-width:920px">
+      <thead><tr><th>항목</th><th>부드러움</th><th class="num">SPARC</th><th class="num">LDLJ</th><th class="num">최대 각속도</th><th class="num">표본 수</th><th>보상작용 (관찰)</th><th class="num">분절 이상 / 급변 제외</th></tr></thead>
+      <tbody>${body}</tbody></table></div>` : '<p class="muted small">기록된 품질 · 보상작용 지표가 없습니다.</p>'}
+    <p class="footnote">· 부드러움 등급은 SPARC(스펙트럼 호장, Balasubramanian 등 2015) 기준 매끄러움(≥ −1.8) / 보통(≥ −2.8) / 불규칙이며, 표본이 적으면 ‘—’로 표시합니다. LDLJ는 로그 무차원 저크입니다.
+      · 보상작용은 화면 · 기준 자세 기준으로 측정 중 관찰된 수치(체간 기울기 · 어깨 으쓱 · 골반 기울기 · 체간 회전)만 기록하며, 진단이나 치료 권고가 아닙니다. · 최대 각속도 · SPARC는 임상 참고용 지표입니다.</p>
+  </section>`;
+}
+
 function romResultHtml(R) {
   const { assessment, patient, prev, rows } = R;
   const sum = summarizeRom(rows);
@@ -2118,6 +2596,8 @@ function romResultHtml(R) {
       <td class="num">${r.cdcDiff != null ? `${r.cdcDiff > 0 ? '+' : ''}${r.cdcDiff}°` : '—'}</td>
       <td class="num">${r.sideDiff != null ? `${r.sideDiff}°` : '—'}</td>
       <td class="num">${skipped ? '—' : r.prevDiff != null ? `${r.prevDiff > 0 ? '+' : ''}${r.prevDiff}°` : (prev ? '—' : '첫 평가')}</td>
+      <td class="quality-cell">${qualityCellHtml(r)}</td>
+      <td class="comp-cell">${compCellHtml(r)}</td>
     </tr>`;
   }).join('');
 
@@ -2140,12 +2620,16 @@ function romResultHtml(R) {
       <span class="sum-chip increase">증가 ${sum.increased}</span>
       ${sum.skipped ? `<span class="sum-chip warn">건너뜀 ${sum.skipped}</span>` : ''}
       <span class="sum-chip">최대 좌우 차이 ${sum.maxSideDiff}°</span>
+      <span class="sum-chip ${sum.compensationEvents ? 'warn' : ''}" id="chipCompensation">보상작용 ${sum.compensationEvents}건</span>
+      <span class="sum-chip ${sum.qualityCaution ? 'warn' : ''}" id="chipQualityCaution">품질 주의 ${sum.qualityCaution}건</span>
+      <span class="sum-chip" id="chipCalibration">캘리브레이션 ${assessment.calibration?.applied ? '적용됨' : '미적용'}</span>
+      <span class="sum-chip" id="chipSmoothness">부드러움 매끄러움 ${sum.smoothCounts.매끄러움} · 보통 ${sum.smoothCounts.보통} · 불규칙 ${sum.smoothCounts.불규칙}</span>
     </div>
     <div class="table-wrap">
       <table class="result-table" id="romResultTable">
         <thead><tr>
           <th class="no-print col-check"><input type="checkbox" id="checkAllRemeasure" aria-label="전체 선택"></th>
-          <th>항목</th><th class="num">측정값</th><th class="num">AAOS 정상</th><th class="num">차이</th><th>제한·증가</th><th class="num">부족률</th><th class="num">CDC 참고치</th><th class="num">CDC 대비</th><th class="num">좌우 차이</th><th class="num">이전 대비</th>
+          <th>항목</th><th class="num">측정값</th><th class="num">AAOS 정상</th><th class="num">차이</th><th>제한·증가</th><th class="num">부족률</th><th class="num">CDC 참고치</th><th class="num">CDC 대비</th><th class="num">좌우 차이</th><th class="num">이전 대비</th><th>움직임 품질</th><th>보상작용</th>
         </tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
@@ -2154,6 +2638,7 @@ function romResultHtml(R) {
       · <b>건너뜀</b>은 통증 등으로 움직이지 못해 측정하지 않고 넘긴 항목입니다. 체크박스로 선택해 언제든 다시 잴 수 있습니다.
       · 차이(−)는 AAOS 정상 상한보다 작음(제한 방향), (+)는 큼(증가)입니다. 부족률(%) = 정상 상한 대비 부족 비율.
       · <b>상태</b>: 굴곡·외전형은 부족률 20% 초과 시 ‘제한’, 정상 상한 초과 시 ‘증가’, 그 외 ‘정상’. 신전 항목은 신전 부족 5° 초과 시 ‘제한’, 정상 허용 과신전을 넘으면 ‘증가’.</p>
+    ${romQualityPanelHtml(R, sum)}
     ${painCardHtml(assessment)}
     <div class="disclaimer"><b>면책:</b> 본 결과지는 카메라 자세 추정 기반의 <b>객관적 측정 수치 기록</b>이며, 의학적 진단이나 치료 권고가 아닙니다. 표준 고니오미터 측정 오차는 약 ±5°로 알려져 있고 카메라 자세 추정 오차가 더해질 수 있으므로 임상 판단의 보조 자료로만 사용해 주세요.</div>
     <p class="source-note">출처: ${AAOS_CITATION} · ${CDC_CITATION}. CDC 값은 수동 관절가동범위의 연령·성별 평균(근사 참고치, 70세 이상은 45–69 값 사용)이며 신전 항목은 절대값으로 비교합니다. 이전 대비·좌우 차이는 같은 측정 조건끼리 비교합니다.</p>`;
@@ -2482,6 +2967,7 @@ async function startRemeasure() {
     tasks, taskIndex: 0, targetIndex: 0, results: [], baselines: {}, phase: 'idle', phaseStart: 0,
     startedAt: nowIso(), currentValue: null, calibFrames: [], startValue: null, extreme: null, lastImprove: 0, trackingStartAt: 0,
     valueWindow: [], extremeWindow: [], userStartedMeasure: false, autoChain: false, reMeasureNotice: null,
+    lastAcceptedAt: null, trackSeries: [], compMap: {}, trackFrames: 0, segOutliersItem: 0, angleRejects: 0, _recentSeg: [],
   };
   app.audio.unlock();
   await enterAssessScreenAndStart();
@@ -2644,6 +3130,15 @@ function bindGlobalEvents() {
   $('#btnPrevMotion')?.addEventListener('click', () => { app.audio.unlock(); previousRomTarget(); });
   $('#btnNextMotion')?.addEventListener('click', () => { app.audio.unlock(); skipCurrentTarget(); });
   $('#btnQuickRotate')?.addEventListener('click', () => { app.audio.unlock(); cycleCameraRotation(); });
+  // v1.4.0 — 캘리브레이션 모드 · 0점 테스트
+  $('#btnCalibOpenSetup')?.addEventListener('click', () => openCalibrationMode('setup'));
+  $('#btnCalibOpenHud')?.addEventListener('click', () => openCalibrationMode('hud'));
+  $('#btnCalibClose')?.addEventListener('click', closeCalibrationMode);
+  $('#btnCalibCapture')?.addEventListener('click', captureCalibNow);
+  $('#btnCalibRetake')?.addEventListener('click', retakeCalib);
+  $('#btnCalibApply')?.addEventListener('click', applyCalib);
+  $('#btnCalibReset')?.addEventListener('click', resetCalib);
+  $('#btnCalibZero')?.addEventListener('click', toggleZeroTest);
   $('#btnViewerSize').addEventListener('click', () => setViewerMini(!$('#viewer').classList.contains('mini')));
   $('#btnViewerSettings').addEventListener('click', async () => {
     const panel = $('#settingsOverlay');
@@ -2677,6 +3172,8 @@ async function boot() {
   try {
     app.store = await new Store().init();
     app.settings = await app.store.getSettings();
+    app.calibrations = (await app.store.getMeta('calibrations')) || {};
+    app.calibration = calibrationFor(app.selectedPatientId);
     app.audio = new AudioFx();
     app.audio.setVoice(!!app.settings.voice);
     app.audio.attachFlash(document.getElementById('flash'));
@@ -2706,6 +3203,12 @@ Object.assign(app, {
   previousRomTarget, updatePrevButton, updateNextButton, skipCurrentTarget, handleShutterKey, smoothRomValue, lastRecordedInView, pickHoldMedian,
   setCameraRotation, cycleCameraRotation, applyCameraRotation, currentCameraRotation, drawRotatedSourceFrame,
   parseDobInput, dobLabel, openDobPicker,
+  // v1.4.0 — 캘리브레이션 · 0점 테스트 · 움직임 품질
+  openCalibrationMode, closeCalibrationMode, captureCalibNow, retakeCalib, applyCalib, resetCalib, toggleZeroTest,
+  renderSetupCalibSummary, calibrationFor, calibrationMeta, activeCalibration,
+  captureCalibration, computeZeroPointMetrics, computePostureMetrics, applyCameraRoll, detectCompensation, aggregateCompensations,
+  computeSmoothness, evaluateSegmentQuality, buildSegmentReference, segmentLengths, formatCalibrationSummary,
+  sparcGrade, QUALITY_CONFIG,
   // 계산·검증 유틸
   computeRaw, computeAngle, buildBaselineFromFrames, simulatePose, simulateBalancePose, computeCenterOfMass,
   buildRomRows, buildBalanceResult, computeFootMetrics, buildShareSummary, computeContainRect,

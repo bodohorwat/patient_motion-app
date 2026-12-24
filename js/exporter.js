@@ -2,6 +2,7 @@
 
 import { VIEWS, SIDE_KO, AAOS_CITATION, CDC_CITATION } from './rom-data.js';
 import { BALANCE_DISCLAIMER } from './analysis.js';
+import { formatCalibrationSummary } from './quality.js';
 
 export const CSV_BOM = '\uFEFF';
 
@@ -56,13 +57,16 @@ export const ROM_CSV_COLUMNS = [
   '항목ID', '항목명', '영문명', '좌우', '측정값(°)', 'AAOS 정상 하한(°)', 'AAOS 정상 상한(°)',
   '정상 상한 대비 차이(°)', '상태', '부족률(%)', 'CDC 연령대', 'CDC 평균 참고치(°)', 'CDC 대비 차이(°)',
   '좌우 차이(°)', '이전 대비 변화(°)', '통증 유무', '통증 부위', 'VAS', '메모',
+  // v1.4.0 — 움직임 품질 · 보상작용 · 캘리브레이션
+  '보상작용 플래그', '보상작용 상세', '부드러움 등급', 'SPARC', 'LDLJ', '최대 각속도(°/s)', '움직임 샘플 수',
+  '분절 이상 프레임', '캘리브레이션 적용', '캘리브레이션 요약',
 ];
 
 export const BALANCE_CSV_COLUMNS = [
   '기록ID', '평가일시', '환자명', '사번', '생년월일', '성별', '평가유형', '측정발',
   '유지시간(초)', '유지율(%)', 'CoM 좌우(ML) 범위(mm)', 'CoM 전후(AP) 범위(mm)',
   'CoM 경로 길이(mm)', '평균 흔들림 속도(mm/s)', '스웨이 면적(mm²)', '밸런스 위험지수', '단계',
-  '통증 유무', '통증 부위', 'VAS', '메모',
+  '통증 유무', '통증 부위', 'VAS', '메모', '캘리브레이션 적용',
 ];
 
 const SEX_KO = { M: '남', F: '여', other: '기타', unspecified: '미입력' };
@@ -70,7 +74,11 @@ const painLabel = (a) => (a.pain?.present === true ? '있음' : a.pain?.present 
 
 export function romCsvRows(assessment, patient, rows) {
   const out = [ROM_CSV_COLUMNS];
+  const calApplied = assessment.calibration?.applied ? '적용됨' : '미적용';
+  const calSummary = assessment.calibration?.applied ? formatCalibrationSummary(assessment.calibration) : '미적용';
   for (const r of rows) {
+    const comps = r.compensations || [];
+    const q = r.quality || null;
     out.push([
       assessment.id, dateLabel(assessment.createdAt), patient?.name || '', patient?.employeeId || '',
       patient?.birthDate || '', SEX_KO[patient?.sex || 'unspecified'] || '미입력', '관절가동범위(ROM)',
@@ -79,6 +87,16 @@ export function romCsvRows(assessment, patient, rows) {
       r.cdcBand || '', r.cdcAvg ?? '', r.cdcDiff ?? '',
       r.sideDiff ?? '', r.prevDiff ?? '', painLabel(assessment), assessment.pain?.location || '',
       assessment.pain?.vas ?? '', assessment.pain?.memo || '',
+      // v1.4.0 — 품질·보상작용·캘리브레이션 (쉼표 없는 구분자 사용)
+      r.skipped ? '' : comps.map((c) => c.label).join('; '),
+      r.skipped ? '' : comps.map((c) => `${c.text} (프레임 ${c.count})`).join('; '),
+      r.skipped || !q ? '' : (q.grade || ''),
+      r.skipped || !q || q.sparc == null ? '' : q.sparc,
+      r.skipped || !q || q.ldlj == null ? '' : q.ldlj,
+      r.skipped || !q || q.maxVelocity == null ? '' : q.maxVelocity,
+      r.skipped || !q || q.n == null ? '' : q.n,
+      r.frames?.segOutliers ?? '',
+      calApplied, calSummary,
     ]);
   }
   return out;
@@ -87,13 +105,14 @@ export function romCsvRows(assessment, patient, rows) {
 export function balanceCsvRows(assessment, patient) {
   const out = [BALANCE_CSV_COLUMNS];
   const b = assessment.balance;
+  const calApplied = assessment.calibration?.applied ? '적용됨' : '미적용';
   for (const [ko, f] of [['오른발', b.right], ['왼발', b.left]]) {
     out.push([
       assessment.id, dateLabel(assessment.createdAt), patient?.name || '', patient?.employeeId || '',
       patient?.birthDate || '', SEX_KO[patient?.sex || 'unspecified'] || '미입력', '균형능력평가', ko,
       f.duration, f.completionPct, f.mlRange, f.apRange, f.pathLength, f.meanVelocity, f.swayArea,
       f.index, f.tier, painLabel(assessment), assessment.pain?.location || '', assessment.pain?.vas ?? '',
-      assessment.pain?.memo || '',
+      assessment.pain?.memo || '', calApplied,
     ]);
   }
   return out;
@@ -222,18 +241,35 @@ export function renderRomPngCanvas({ assessment, patient, rows }) {
   p.ctx.fillText('영상은 저장하지 않았으며, 각도 수치만 기록합니다. · AAOS 정상치와 CDC(연령·성별 평균, 근사 참고치)를 함께 표시', p.pad, p.y);
   p.y += 22;
 
+  // v1.4.0 — 품질 요약 줄 (캘리브레이션 · 보상작용 · 품질 주의 · 부드러움 분포)
+  {
+    const cal = assessment.calibration;
+    const calTxt = cal?.applied ? `캘리브레이션 적용됨 (${formatCalibrationSummary(cal)})` : '캘리브레이션 미적용';
+    const measured = rows.filter((r) => !r.skipped);
+    const compEvents = measured.reduce((s, r) => s + (r.compensations?.length || 0), 0);
+    const compItems = measured.filter((r) => (r.compensations?.length || 0) > 0).length;
+    const qCaution = measured.filter((r) => r.quality?.grade === '불규칙').length;
+    const smooth = { 매끄러움: 0, 보통: 0, 불규칙: 0 };
+    for (const r of measured) if (r.quality?.grade && smooth[r.quality.grade] != null) smooth[r.quality.grade] += 1;
+    p.setFont(13, 700, COLORS.primaryDark);
+    p.ctx.fillText(`${calTxt}   ·   보상작용 발생 ${compEvents}건(항목 ${compItems})   ·   품질 주의 ${qCaution}건   ·   부드러움 매끄러움 ${smooth.매끄러움} / 보통 ${smooth.보통} / 불규칙 ${smooth.불규칙}`, p.pad, p.y);
+    p.y += 24;
+  }
+
   // 표
   const cols = [
-    { key: 'name', w: 330, label: '항목' }, { key: 'value', w: 86, label: '측정값' }, { key: 'aaos', w: 108, label: 'AAOS 정상' },
-    { key: 'diff', w: 80, label: '차이' }, { key: 'status', w: 74, label: '상태' }, { key: 'pct', w: 86, label: '부족률' },
-    { key: 'cdc', w: 158, label: 'CDC 참고치' }, { key: 'prev', w: 118, label: '이전 대비' },
+    { key: 'name', w: 250, label: '항목' }, { key: 'value', w: 70, label: '측정값' }, { key: 'aaos', w: 94, label: 'AAOS 정상' },
+    { key: 'diff', w: 66, label: '차이' }, { key: 'status', w: 62, label: '상태' }, { key: 'pct', w: 66, label: '부족률' },
+    { key: 'cdc', w: 128, label: 'CDC 참고치' }, { key: 'prev', w: 86, label: '이전 대비' },
+    { key: 'quality', w: 112, label: '움직임 품질' }, { key: 'comp', w: 106, label: '보상작용' },
   ];
+  const COMP_SHORT = { trunk_lean: '기울기', shoulder_shrug: '으쓱', pelvic_tilt: '골반', trunk_rotation: '회전' };
   const rowH = 38;
   const drawHeader = () => {
     roundRectPath(p.ctx, p.pad, p.y, p.contentW, rowH, 8);
     p.ctx.fillStyle = '#f1f5f9'; p.ctx.fill();
     let x = p.pad;
-    p.setFont(14, 700, COLORS.primaryDark);
+    p.setFont(13, 700, COLORS.primaryDark);
     for (const c of cols) { p.ctx.fillText(c.label, x + 8, p.y + 25); x += c.w; }
     p.y += rowH;
   };
@@ -241,8 +277,8 @@ export function renderRomPngCanvas({ assessment, patient, rows }) {
   rows.forEach((r, i) => {
     if (i % 2 === 1) { p.ctx.fillStyle = COLORS.soft; p.ctx.fillRect(p.pad, p.y, p.contentW, rowH); }
     let x = p.pad;
-    const cell = (c, txt, color = COLORS.ink, weight = 400, align = 'left') => {
-      p.setFont(14, weight, color);
+    const cell = (c, txt, color = COLORS.ink, weight = 400, align = 'left', size = 14) => {
+      p.setFont(size, weight, color);
       p.ctx.textAlign = align;
       p.ctx.fillText(txt, align === 'right' ? x + c.w - 10 : x + 8, p.y + 25);
       p.ctx.textAlign = 'left';
@@ -256,11 +292,38 @@ export function renderRomPngCanvas({ assessment, patient, rows }) {
     cell(cols[5], r.skipped ? '—' : `${r.deficitPct}%`, (r.deficitPct ?? 0) >= 20 ? COLORS.bad : COLORS.sub, 500, 'right');
     cell(cols[6], r.cdcAvg != null ? `${r.cdcAvg}° (${r.cdcBand || ''})` : '—', COLORS.sub, 400, 'right');
     cell(cols[7], r.skipped ? '—' : r.prevDiff == null ? '첫 평가' : `${r.prevDiff > 0 ? '+' : ''}${r.prevDiff}°`, COLORS.sub, 400, 'right');
+    const qd = r.skipped ? null : r.quality;
+    const qTxt = qd?.grade ? `${qd.grade}${qd.sparc != null ? ` (${qd.sparc})` : ''}` : '—';
+    cell(cols[8], qTxt, qd?.grade === '불규칙' ? COLORS.warn : qd?.grade === '매끄러움' ? COLORS.good : COLORS.sub, 600, 'left', 12);
+    const comps = r.skipped ? [] : (r.compensations || []);
+    const cTxt = comps.length ? comps.map((c) => `⚠${COMP_SHORT[c.type] || c.label}`).join(' ') : '—';
+    cell(cols[9], cTxt, comps.length ? COLORS.warn : COLORS.sub, comps.length ? 700 : 400, 'left', 12);
     p.y += rowH;
     p.ctx.strokeStyle = COLORS.line; p.ctx.lineWidth = 1;
     p.ctx.beginPath(); p.ctx.moveTo(p.pad, p.y); p.ctx.lineTo(p.pad + p.contentW, p.y); p.ctx.stroke();
   });
-  p.y += 26;
+  p.y += 20;
+
+  // v1.4.0 — 움직임 품질 · 보상작용 상세 (관찰 수치만)
+  {
+    const details = rows.filter((r) => !r.skipped && (r.quality?.n != null || (r.compensations || []).length || r.frames?.segOutliers));
+    if (details.length) {
+      p.sectionTitle('움직임 품질 · 보상작용 상세 (관찰 수치)');
+      for (const r of details) {
+        const parts = [];
+        const q = r.quality;
+        if (q?.grade) parts.push(`부드러움 ${q.grade}${q.sparc != null ? ` (SPARC ${q.sparc}${q.ldlj != null ? `, LDLJ ${q.ldlj}` : ''})` : ''}`);
+        else parts.push('부드러움 —');
+        if (q?.maxVelocity != null) parts.push(`최대 각속도 ${q.maxVelocity}°/s`);
+        if ((r.compensations || []).length) parts.push(`보상작용 ${r.compensations.map((c) => `${c.text} ×${c.count}프레임`).join(', ')}`);
+        else parts.push('보상작용 없음');
+        if (r.frames?.segOutliers) parts.push(`분절 이상 제외 ${r.frames.segOutliers}프레임`);
+        p.paragraph(`· ${r.nameKo}${r.side ? ` · ${SIDE_KO[r.side]}` : ''} — ${parts.join(' · ')}`, { size: 12.5, color: COLORS.ink, lineH: 18, gap: 1 });
+      }
+      p.y += 8;
+    }
+  }
+  p.y += 10;
 
   // 통증
   const pain = assessment.pain || {};
@@ -275,7 +338,7 @@ export function renderRomPngCanvas({ assessment, patient, rows }) {
 
   p.paragraph('참고: AAOS 정상 가동범위(1965) 기준의 정상 상한과의 차이입니다. 차이 − 는 정상 상한보다 작음(제한), + 는 큼(증가)을 뜻합니다. 부족률(%) = 정상 상한 대비 부족 비율. 표준 고니오미터 측정 오차는 약 ±5°로 알려져 있습니다. CDC 값은 수동 관절가동범위 연령·성별 평균의 근사 참고치이며 신전 항목은 절대값으로 비교합니다.', { size: 13, color: COLORS.sub, lineH: 20 });
   p.paragraph('면책: 본 결과지는 카메라 자세 추정 기반의 객관적 측정 수치 기록이며, 의학적 진단이나 치료 권고가 아닙니다. 임상 판단의 보조 자료로만 사용해 주세요.', { size: 13, weight: 600, color: COLORS.ink, lineH: 20 });
-  p.paragraph(`출처: ${AAOS_CITATION} · ${CDC_CITATION}`, { size: 12, color: COLORS.sub, lineH: 18 });
+  p.paragraph('출처: ' + AAOS_CITATION + ' · ' + CDC_CITATION + ' · 부드러움: SPARC(Balasubramanian et al., 2015) · LDLJ · 보상작용은 화면·기준 자세 기준의 관찰 수치입니다.', { size: 12, color: COLORS.sub, lineH: 18 });
   return p.finish();
 }
 

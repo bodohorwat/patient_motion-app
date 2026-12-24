@@ -141,6 +141,9 @@ export function computeRaw(world, baseline = null, visThreshold = 0.5) {
     hipAb: { L: null, R: null }, hipSag: { L: null, R: null }, kneeSag: { L: null, R: null }, ankleAng: { L: null, R: null },
     elbowSag: { L: null, R: null },
     trunkLatL: null, trunkLatR: null, trunkSag: null, cervicalSag: null,
+    // v1.4.0 — 화면 기준 자세 지표·보상작용 감지용 (THIRD_PARTY_NOTICES.md 참고)
+    torsoLen: null, trunkVert: null, pelvicTilt: null, trunkRotation: null,
+    shoulderHeight: { L: null, R: null },
   };
   if (!world || world.length < 33) return res;
   const ok = (i) => (world[i]?.visibility ?? 1) >= visThreshold;
@@ -153,6 +156,16 @@ export function computeRaw(world, baseline = null, visThreshold = 0.5) {
   lateral = norm(sub(lateral, mul(up, dot(lateral, up))));
   const forward = norm(cross(lateral, up));
   const down = mul(up, -1);
+
+  // v1.4.0 — 화면 수직 기준 체간 기울기(°), 골반선·어깨선 회전(°), 어깨 높이(cm)
+  res.torsoLen = len(sub(midSh, midHip));
+  res.trunkVert = Math.atan2(up.x, -up.y) * DEG;
+  if (baseline?.forward && baseline?.lateral) {
+    res.pelvicTilt = Math.atan2(dot(lateral, baseline.forward), dot(lateral, baseline.lateral)) * DEG;
+    const shLine = sub(world[11], world[12]);
+    const shPerp = norm(sub(shLine, mul(up, dot(shLine, up))));
+    res.trunkRotation = Math.atan2(dot(shPerp, baseline.forward), dot(shPerp, baseline.lateral)) * DEG;
+  }
 
   if (baseline?.up) {
     res.trunkSag = Math.atan2(dot(up, baseline.forward), dot(up, baseline.up)) * DEG;
@@ -169,6 +182,7 @@ export function computeRaw(world, baseline = null, visThreshold = 0.5) {
     const S = SIDE_IDX[side];
     const out = side === 'L' ? lateral : mul(lateral, -1);
 
+    res.shoulderHeight[side] = ok(S.shoulder) ? dot(sub(world[S.shoulder], midHip), up) * 100 : null;
     if (ok(S.shoulder) && ok(S.elbow)) {
       const arm = norm(sub(world[S.elbow], world[S.shoulder]));
       res.shoulderElev[side] = Math.acos(clamp(dot(arm, down), -1, 1)) * DEG;
@@ -257,7 +271,7 @@ export function computeRaw(world, baseline = null, visThreshold = 0.5) {
   return res;
 }
 
-const BASE_SCALARS = ['shoulderElev', 'shoulderSag', 'hipAb', 'hipSag', 'kneeSag', 'elbowSag', 'ankleAng'];
+const BASE_SCALARS = ['shoulderElev', 'shoulderSag', 'hipAb', 'hipSag', 'kneeSag', 'elbowSag', 'ankleAng', 'shoulderHeight'];
 
 /**
  * 준비 자세 프레임들(월드 랜드마크 배열)로 기준 축·기준 각도(평균)를 만든다.
