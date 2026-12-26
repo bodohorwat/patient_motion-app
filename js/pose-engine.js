@@ -685,87 +685,8 @@ export function computeCenterOfMass(world, visThreshold = 0.5) {
 }
 
 /* ───────────────────────── 오버레이 그리기 ───────────────────────── */
-
-/**
- * 캔버스에 스켈레톤 & 관절점을 그린다.
- * 신뢰도 낮은 관절점은 "빨간 빈 점"(테두리만 빨강, 속 비움)으로 표시.
- */
-export function drawPoseOverlay(ctx, opts) {
-  const {
-    cw, ch, image, contentRect, visThreshold = 0.5, showSkeleton = true, mirrored = false,
-    sim = false, motionId = null,
-  } = opts;
-  ctx.clearRect(0, 0, cw, ch);
-
-  if (sim) {
-    // 가상 카메라 배경
-    const g = ctx.createLinearGradient(0, 0, 0, ch);
-    g.addColorStop(0, '#10202c');
-    g.addColorStop(0.65, '#16313f');
-    g.addColorStop(1, '#0d1b24');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, cw, ch);
-    // 바닥선
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(0, ch * 0.9);
-    ctx.lineTo(cw, ch * 0.9);
-    ctx.stroke();
-  }
-
-  if (!image || !image.length || !contentRect) return { lowVisCount: 0, drawn: 0 };
-
-  const rect = contentRect;
-  const mapPt = (p) => {
-    const nx = mirrored ? 1 - p.x : p.x;
-    return [rect.x + nx * rect.w, rect.y + p.y * rect.h];
-  };
-  const isLow = (i) => (image[i]?.visibility ?? 1) < visThreshold;
-
-  let lowVisCount = 0;
-
-  if (showSkeleton) {
-    ctx.lineWidth = Math.max(2.5, rect.w * 0.006);
-    ctx.lineCap = 'round';
-    for (const [a, b] of POSE_CONNECTIONS) {
-      if (isLow(a) || isLow(b)) continue;
-      const [ax, ay] = mapPt(image[a]);
-      const [bx, by] = mapPt(image[b]);
-      ctx.strokeStyle = 'rgba(56, 230, 200, 0.88)';
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, by);
-      ctx.stroke();
-    }
-  }
-
-  // 관절점
-  const r = Math.max(4, rect.w * 0.0085);
-  for (let i = 0; i < image.length; i++) {
-    const [x, y] = mapPt(image[i]);
-    if (isLow(i)) {
-      lowVisCount += 1;
-      // 빨간 빈 점(테두리만, 속은 비움)
-      ctx.beginPath();
-      ctx.arc(x, y, r * 1.25, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(0,0,0,0)';
-      ctx.fill();
-      ctx.lineWidth = Math.max(2.2, r * 0.5);
-      ctx.strokeStyle = '#ff2b2b';
-      ctx.stroke();
-    } else {
-      ctx.beginPath();
-      ctx.arc(x, y, r * 0.82, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(255,255,255,0.95)';
-      ctx.fill();
-      ctx.lineWidth = Math.max(1.5, r * 0.35);
-      ctx.strokeStyle = 'rgba(10, 60, 60, 0.9)';
-      ctx.stroke();
-    }
-  }
-  return { lowVisCount, drawn: image.length };
-}
+// v1.5.0 — 오버레이 렌더링(움직임선·기준축·각도 호·관절명·각도 배지)은 js/overlay.js 로 분리했다.
+// 기존 drawPoseOverlay 는 js/overlay.js 의 drawPoseOverlay 가 대체한다.
 
 /* ───────────────────────── MediaPipe · 카메라 ───────────────────────── */
 

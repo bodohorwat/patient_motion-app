@@ -3,8 +3,8 @@
 // 버전을 올릴 때: APP_VERSION · APP_TAG · APP_RELEASES(맨 위) → CHANGELOG.md → README.md → git 태그
 
 export const APP_NAME = '환자 동작 평가';
-export const APP_VERSION = '1.4.0';
-export const APP_TAG = 'v1.4.0';
+export const APP_VERSION = '1.5.0';
+export const APP_TAG = 'v1.5.0';
 export const SCHEMA_VERSION = 3;          // IndexedDB / 백업 JSON 스키마 버전
 export const MIN_SUPPORTED_SCHEMA = 1;    // 복원 시 마이그레이션으로 받아들일 수 있는 최소 버전
 export const REFERENCE_VERSION = '2026-12-23';
@@ -35,6 +35,11 @@ export const MIGRATIONS = [
 // (최신 버전이 위에 오도록 정렬 — 버전 이력 모달에서 그대로 렌더링)
 // tag: nil이면 Git 태그 없이 커밋으로만 배포된 중간 패치입니다.
 export const APP_RELEASES = [
+  {
+    version: '1.5.0', tag: 'v1.5.0', date: '2026-12-27', commit: null,
+    title: '스포츠·임상 분석 스타일 시각 오버레이 — 움직임선 강조 · 기준축 점선 · 각도 호 · 관절명 · 실시간 각도 배지',
+    note: 'v1.4.0 기능·로직·저장 스키마는 그대로 유지. 전신 스켈레톤을 은은한 반투명 라인으로 낮추고 현재 측정 관절 체인(어깨–팔꿈치–손목 등)을 굵고 선명한 강조색+흰 코어로 표시, 활성 관절의 최근 움직임 미니 궤적(약 0.95초 페이드아웃), 동작별 기준축(수직축·수평축·상완/허벅지 연장선·중립 기준선)을 점선과 한글 축 라벨로 표시, 기준 벡터와 이동 벡터 사이 반투명 각도 호(부채꼴), 관절명 한글 pill 배지(겹침 회피 오프셋 · 회전/좌우 반전에서도 항상 정방향 텍스트), 관절 꼭짓점 옆 실시간 각도 배지(고정폭 숫자, 상태별 색: 대기·측정 중·최대 유지·기록·품질 주의·신뢰도 낮음)와 최고 도달 각도(Peak), 가이드 HUD에 최고·참고치(AAOS/CDC) 미니 표시, 측정 중 가이드 오버레이를 상단 컴팩트 모드로 접어 시야 확보, 설정에 상세 오버레이·관절명 라벨 ON/OFF(기본 ON) 추가.',
+  },
   {
     version: '1.4.0', tag: 'v1.4.0', date: '2026-12-24', commit: null,
     title: '캘리브레이션 모드 · 0점 테스트 · 분절 길이 이상치 게이트 · 보상작용 감지 · 움직임 부드러움(SPARC/LDLJ)',
@@ -96,6 +101,8 @@ export const DEFAULT_SETTINGS = {
   storageMode: 'owner',    // 'owner' | 'share'
   visibilityThreshold: 0.5, // 신뢰도(visibility) 이 값 미만은 빨간 빈 점 + 각도 계산 제외
   showSkeleton: true,
+  overlayDetail: true,      // v1.5.0 — 상세 오버레이(움직임선 강조·기준축·각도 호·궤적·각도 배지) 기본 ON
+  overlayJointLabels: true, // v1.5.0 — 관절명 pill 라벨 표시 기본 ON
   focusModeTried: null,    // 'applied' | 'unsupported' | null
 };
 

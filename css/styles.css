@@ -852,6 +852,42 @@ table.result-table { width: 100%; border-collapse: collapse; font-size: 14px; mi
   .quality-cell .item-view { display: none; }
 }
 
+/* ───────── v1.5.0 시각 오버레이 — 가이드 HUD 최고·참고 · 측정 중 컴팩트 가이드 ───────── */
+.guide-live { flex-wrap: wrap; justify-content: center; row-gap: 2px; column-gap: 8px; }
+.guide-live .gl-sep { color: #64748b; font-weight: 600; font-size: 0.9em; margin: 0 1px; }
+.guide-live .gl-lab { color: #94a3b8; font-size: 0.82em; font-weight: 700; letter-spacing: 0.01em; }
+.guide-live b.gl-sub {
+  font-size: 1.02em; font-weight: 800; color: #fde68a; text-shadow: none; letter-spacing: 0;
+  font-variant-numeric: tabular-nums; line-height: 1.1;
+}
+/* 측정 중(armed/tracking/recorded/gate) 가이드 오버레이를 상단 컴팩트(1~2줄)로 접어 환자·오버레이 시야 확보 */
+.guide-overlay.compact {
+  top: 54px; width: min(94%, 860px); max-height: none; padding: 4px 12px 5px; border-radius: 13px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 1px 10px;
+  background: rgba(15, 23, 42, 0.6);
+}
+.guide-overlay.compact .guide-sub,
+.guide-overlay.compact .guide-text,
+.guide-overlay.compact .guide-tip { display: none; }
+.guide-overlay.compact .guide-step { font-size: 11px; }
+.guide-overlay.compact .guide-title { font-size: clamp(16px, 1.8vw, 19px); margin: 0; line-height: 1.15; }
+.guide-overlay.compact .guide-live { margin: 0; padding: 1px 10px; font-size: 12.5px; border-radius: 11px; column-gap: 4px; }
+.guide-overlay.compact .guide-live b { font-size: 1.35em; }
+.guide-overlay.compact .guide-live b.gl-sub { font-size: 0.96em; }
+.guide-overlay.compact .guide-status { margin: 0; font-size: 12px; min-height: 0; line-height: 1.2; flex-basis: 100%; }
+.guide-overlay.compact .comp-chips { margin: 0; flex-basis: 100%; }
+.viewer.mini .guide-overlay.compact { top: auto; padding: 0; background: transparent; border: none; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+@media (max-width: 640px) {
+  .guide-overlay.compact { top: 106px; width: calc(100% - 16px); padding: 4px 8px 5px; gap: 1px 6px; border-radius: 12px; }
+  .guide-overlay.compact .guide-title { font-size: 16px; }
+  .guide-overlay.compact .guide-live { font-size: 12px; padding: 1px 8px; column-gap: 4px; }
+  .guide-overlay.compact .guide-live b { font-size: 1.3em; }
+  .guide-overlay.compact .guide-live b.gl-sub { font-size: 0.96em; }
+  .guide-overlay.compact .guide-status { font-size: 11.5px; }
+  .guide-overlay.compact .guide-step { font-size: 10.5px; }
+  .viewer.mini .guide-overlay.compact { top: auto; padding: 0; }
+}
+
 /* ───────── 인쇄(PDF 저장) ───────── */
 @media print {
   @page { size: A4; margin: 10mm; }

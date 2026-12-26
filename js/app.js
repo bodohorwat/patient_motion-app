@@ -12,8 +12,11 @@ import { Store, uid, nowIso } from './store.js';
 import { AudioFx } from './audio.js';
 import {
   computeRaw, computeAngle, buildBaselineFromFrames, simulatePose, simulateBalancePose, computeCenterOfMass,
-  drawPoseOverlay, computeContainRect, PoseFilter, createPoseLandmarker, startCamera, stopStream, listVideoInputs,
+  computeContainRect, PoseFilter, createPoseLandmarker, startCamera, stopStream, listVideoInputs,
 } from './pose-engine.js';
+import {
+  drawPoseOverlay, computeOverlayGeometry, resetOverlayTrail, resolveOverlayState, OVERLAY_SPEC, OVERLAY_PALETTE,
+} from './overlay.js';
 import {
   buildRomRows, summarizeRom, buildBalanceResult, computeFootMetrics, downsampleTrajectory, buildShareSummary,
 } from './analysis.js';
@@ -729,13 +732,16 @@ function settingsHtml(prefix) {
       </select></div>
     <div class="set-note">세로로(90° 틀어져) 설치된 USB 카메라(예: 모티피지오)는 <b>90° 또는 270°</b>로 회전하면 화면·자세 인식이 함께 보정됩니다. 측정 화면 상단의 <b>↻</b> 버튼으로 90°씩 바꿀 수 있습니다.</div>
     <div class="set-row"><label class="set-label">좌우 반전</label><input type="checkbox" data-setting="mirror" ${s.mirror ? 'checked' : ''}></div>
+    <div class="set-row"><label class="set-label">상세 오버레이 (움직임선·기준축·각도 호·궤적·각도 배지)</label><input type="checkbox" data-setting="overlayDetail" ${s.overlayDetail !== false ? 'checked' : ''}></div>
+    <div class="set-row"><label class="set-label">관절명 라벨 표시 (어깨·팔꿈치·무릎 등)</label><input type="checkbox" data-setting="overlayJointLabels" ${s.overlayJointLabels !== false ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">음성 안내 (한국어 TTS)</label><input type="checkbox" data-setting="voice" ${s.voice ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">시뮬레이션(데모) 모드</label><input type="checkbox" data-setting="simulation" ${s.simulation ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">캡처 후 다음 동작 자동 측정 시작</label><input type="checkbox" data-setting="autoAdvanceMeasure" ${s.autoAdvanceMeasure ? 'checked' : ''}></div>
     <div class="set-row"><label class="set-label">저장 모드</label>
       <select data-setting="storageMode"><option value="owner" ${s.storageMode === 'owner' ? 'selected' : ''}>본인용 (IndexedDB + 스냅샷)</option><option value="share" ${s.storageMode === 'share' ? 'selected' : ''}>공유용 (이 기기 브라우저에만)</option></select></div>
     <div class="set-note">블루투스 리모컨 / 키보드 셔터: PC(키보드)·안드로이드에서는 측정 화면에서 <b>Enter · Space</b>(키보드형 블루투스 리모컨 포함)로 ‘시작’을 누를 수 있습니다. iPhone Safari는 OS 제약으로 볼륨 셔터 리모컨을 지원하지 않습니다.</div>
-    <div class="set-note">신뢰도(visibility) &lt; ${s.visibilityThreshold} 관절점은 빨간 빈 점으로 표시하고 각도 계산에서 제외 · 좌표 스무딩 One Euro Filter · 3D 월드 랜드마크 각도 계산 · 영상은 저장하지 않습니다.</div>`;
+    <div class="set-note">신뢰도(visibility) &lt; ${s.visibilityThreshold} 관절점은 빨간 빈 점으로 표시하고 각도 계산에서 제외 · 좌표 스무딩 One Euro Filter · 3D 월드 랜드마크 각도 계산 · 영상은 저장하지 않습니다.</div>
+    <div class="set-note">v1.5.0 오버레이: 굵은 강조선=현재 측정 관절 체인 · 점선=기준축 · 반투명 부채꼴=각도 호 · 미니 궤적=활성 관절의 최근 움직임(약 1초) · 색=측정 상태(파랑=대기·측정 중, 초록=최대 유지·기록, 주황=품질 주의, 빨강=신뢰도 낮음).</div>`;
 }
 
 async function setSetting(key, val) {
@@ -1140,7 +1146,43 @@ function registerFrame(frame, now) {
   handlePoseFrame(now, filtered);
 }
 
-function drawViewer() {
+/* v1.5.0 — 오버레이 HUD 도우미: 현재 측정 항목의 기존 기록값 · 참고치 문구 · 가이드 실시간 각도/최고/참고 */
+function lastRecordedFor(s, motionId, side) {
+  if (!s || !Array.isArray(s.results) || !motionId) return null;
+  for (let i = s.results.length - 1; i >= 0; i--) {
+    const r = s.results[i];
+    if (r.motionId === motionId && (r.side || null) === (side || null)) return r;
+  }
+  return null;
+}
+function referenceTextFor(motion, patient) {
+  if (!motion) return '—';
+  let t = `${motion.aaos[0]}–${motion.aaos[1]}°`;
+  try {
+    const cdc = getCdcReference(motion, patient || currentPatient());
+    if (cdc && cdc.avg != null) t += ` · CDC ${cdc.avg}°`;
+  } catch { /* noop */ }
+  return t;
+}
+function updateLiveHud(s, motion, target, value) {
+  const live = $('#liveAngle');
+  if (live) live.textContent = value == null ? '—' : `${Math.round(value)}°`;
+  const peakEl = $('#livePeak');
+  if (peakEl) {
+    let peak = null;
+    if (s?.phase === 'recorded') {
+      const rr = lastRecordedFor(s, target?.motionId || motion?.id, target?.side || null);
+      peak = rr?.value ?? null;
+    } else if (s?.phase === 'tracking' && s.extreme != null && Number.isFinite(s.extreme)) {
+      peak = Math.round(s.extreme);
+    }
+    peakEl.textContent = peak == null ? '—' : `${peak}°`;
+  }
+  const refEl = $('#liveRef');
+  if (refEl) refEl.textContent = motion ? referenceTextFor(motion, currentPatient()) : '—';
+}
+
+function drawViewer(nowOverride) {
   const viewerEl = $('#viewer');
   const canvas = $('#overlay');
   const cw = viewerEl.clientWidth; const ch = viewerEl.clientHeight;
@@ -1176,14 +1218,61 @@ function drawViewer() {
     }
   }
   const s = app.session;
-  const motionId = s?.type === 'rom' ? (s.tasks?.[s.taskIndex]?.targets?.[s.targetIndex]?.motionId || null) : null;
+  const now = nowOverride != null ? nowOverride : performance.now();
+  const t = s?.type === 'rom' ? s.tasks?.[s.taskIndex] : null;
+  const target = t?.kind === 'measure' ? (t.targets?.[s.targetIndex] || t.targets?.[0]) : null;
+  const motionId = target?.motionId || null;
+  const motion = motionId ? MOTIONS[motionId] : null;
+  const phase = s?.type === 'rom' ? s.phase : null;
+  // v1.5.0 — 각도 배지·최고 도달 각도·상태 색
+  const rec = (phase === 'recorded' && motion) ? lastRecordedFor(s, motionId, target?.side || null) : null;
+  let displayValue = null;
+  if (rec) displayValue = rec.value;
+  else if (phase && s && s.currentValue != null && Number.isFinite(s.currentValue)) displayValue = s.currentValue;
+  let peak = null;
+  if (rec) peak = rec.value;
+  else if (phase === 'tracking' && s && s.extreme != null && Number.isFinite(s.extreme)) peak = Math.round(s.extreme);
+  const hold = !!(phase === 'tracking' && s && s.lastImprove && (now - s.lastImprove) >= HOLD_MS * 0.35);
+  const quality = s?.qualityState === '분절 길이 이상' ? 'bad' : s?.qualityState === '흔들림 주의' ? 'warn' : 'good';
+  const isMini = viewerEl.classList.contains('mini');
+  // v1.5.0 — 측정 중에는 안내 오버레이를 상단 컴팩트 모드로 접어 오버레이 시야를 확보
+  const guideEl = $('#guideOverlay');
+  const compact = !!(guideEl && s && s.type === 'rom' && t && t.kind === 'measure' && ['armed', 'tracking', 'recorded', 'gate'].includes(s.phase));
+  if (guideEl) guideEl.classList.toggle('compact', compact);
+  // 컴팩트 가이드 카드 영역을 오버레이 배지·라벨이 피하도록 사각형 캐시 (상태 변경·리사이즈 때마다 갱신)
+  let avoid = [];
+  if (compact && guideEl && !isMini) {
+    const key = `${cw}x${ch}|${s.taskIndex}|${s.targetIndex}|${($('#guideStatus')?.textContent || '').length}`;
+    if (viewerState._avoidKey !== key || !viewerState._avoid) {
+      const gr = guideEl.getBoundingClientRect(); const vr = viewerEl.getBoundingClientRect();
+      viewerState._avoidKey = key;
+      viewerState._avoid = gr.width ? [{ x: gr.left - vr.left, y: gr.top - vr.top, w: gr.width, h: gr.height }] : [];
+    }
+    avoid = viewerState._avoid;
+  } else if (viewerState._avoid && viewerState._avoid.length) {
+    viewerState._avoidKey = null; viewerState._avoid = [];
+  }
   const stats = drawPoseOverlay(ctx, {
     cw, ch, image: viewerState.frame?.image || null, contentRect: rect,
     visThreshold: app.settings.visibilityThreshold,
     showSkeleton: app.settings.showSkeleton,
+    detail: app.settings.overlayDetail !== false,
+    jointLabels: app.settings.overlayJointLabels !== false,
     mirrored: !!app.settings.mirror,
     sim: viewerState.source === 'sim',
+    mini: isMini,
     motionId,
+    side: target?.side || null,
+    view: t?.view || null,
+    phase,
+    angle: displayValue,
+    peak,
+    hold,
+    quality,
+    now,
+    trailKey: s && t ? `${s.startedAt || ''}|${s.taskIndex}|${s.targetIndex}|${motionId || ''}|${target?.side || 'N'}` : '',
+    safe: { top: cw < 640 ? 104 : 56, bottom: cw < 640 ? 78 : 70, left: 10, right: 10 },
+    avoid,
   });
   viewerState.overlayStats = stats;
   viewerState.lowVisCount = stats.lowVisCount;
@@ -1874,7 +1963,7 @@ function renderGuide() {
     const sideHint = t.view === 'side' && tg.side ? ' · 옆모습: 측정할 쪽이 카메라를 향하게' : '';
     $('#guideTip').textContent = `기준 ${m.aaosNote} · ${m.tip}${sideHint}`;
     $('#guideLive').classList.remove('hidden');
-    $('#liveAngle').textContent = '—';
+    updateLiveHud(s, m, tg, null);
   }
 }
 
@@ -2007,8 +2096,7 @@ function handlePoseFrame(now, fr) {
     s.lastRaw = raw;
     s.lastRawValue = rawValue;
     updateQualityBadge(s, segEval, rawValue);
-    const live = $('#liveAngle');
-    if (live) live.textContent = value == null ? '—' : `${Math.round(value)}°`;
+    updateLiveHud(s, motion, target, value);
     // v1.4.0 — 보상작용 감지 (rehabitation 영감): tracking 중 프레임 플래그를 항목 단위로 병합
     if (s.phase === 'tracking' && baseline) {
       const flags = detectCompensation(target.motionId, target.side, raw, baseline, cal);
@@ -2168,7 +2256,9 @@ function recordRomValue(now, motion, target, t, s) {
   setGuideStatus(`기록되었습니다: ${rounded}°${autoNext ? ' · 잠시 후 다음 동작을 자동으로 시작합니다' : ''}`, 'ok');
   if (autoNext) app.audio.speak('기록 완료');
   setStartButton('기록 완료', true);
+  updateLiveHud(s, motion, target, s.currentValue != null ? s.currentValue : rounded);
   const live = $('#liveAngle'); if (live) live.textContent = `${rounded}°`;
+  const peakEl = $('#livePeak'); if (peakEl) peakEl.textContent = `${rounded}°`;
   renderSessionPanel();
   const token = app.sessionToken;
   clearTimeout(app._advanceTimer);
@@ -3209,6 +3299,9 @@ Object.assign(app, {
   captureCalibration, computeZeroPointMetrics, computePostureMetrics, applyCameraRoll, detectCompensation, aggregateCompensations,
   computeSmoothness, evaluateSegmentQuality, buildSegmentReference, segmentLengths, formatCalibrationSummary,
   sparcGrade, QUALITY_CONFIG,
+  // v1.5.0 — 시각 오버레이(움직임선·기준축·각도 호·관절명·각도 배지)
+  drawPoseOverlay, computeOverlayGeometry, resetOverlayTrail, resolveOverlayState, OVERLAY_SPEC, OVERLAY_PALETTE,
+  referenceTextFor, lastRecordedFor, updateLiveHud,
   // 계산·검증 유틸
   computeRaw, computeAngle, buildBaselineFromFrames, simulatePose, simulateBalancePose, computeCenterOfMass,
   buildRomRows, buildBalanceResult, computeFootMetrics, buildShareSummary, computeContainRect,
